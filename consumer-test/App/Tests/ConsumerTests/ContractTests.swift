@@ -152,4 +152,109 @@ final class ContractTests: XCTestCase {
                             "the error has no code: \(text)")
         }
     }
+
+    func testIncomingRefs() throws {
+        func check(_ condition: Bool, _ message: String) { XCTAssertTrue(condition, message) }
+        func errorText(_ body: () throws -> Void) -> String {
+            do { try body(); return "no error" }
+            catch let error as MiniGrafError { return error.message }
+            catch { return "unexpected error" }
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let incomingPath = dir.appendingPathComponent("incoming.graph").path
+
+        let target = "82958a33-8334-5ef8-ae38-de39ce3fab69"
+        let source = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        let expected: Set<IncomingRef> = [IncomingRef(source: source, attribute: ":edge"), IncomingRef(source: source, attribute: ":other")]
+        let setup = """
+            (transact [[#uuid "\(source)" :edge #uuid "\(target)"]
+              [#uuid "\(source)" :other #uuid "\(target)"] [:alias :edge :target]])
+            """
+        func complete(_ tx: MiniGrafWriteTransaction) throws -> Set<IncomingRef> {
+            switch try tx.incomingRefs(target: target.uppercased(), maxLinks: 2, maxRecords: 100) {
+            case .complete(let links, let recordsExamined):
+                check(recordsExamined >= 2 && recordsExamined <= 100, "bounded record count")
+                return Set(links)
+            case .exhausted:
+                check(false, "expected complete")
+                return []
+            }
+        }
+        let memory = try MiniGrafDb.openInMemory()
+        let tx = try memory.beginWrite()
+        if case .complete(let links, let recordsExamined) = try tx.incomingRefs(target: target, maxLinks: 0, maxRecords: 0) {
+            check(links.isEmpty && recordsExamined == 0, "complete-empty")
+        } else { check(false, "expected complete-empty") }
+        _ = try tx.execute(datalog: setup)
+        let limits: [(Int64, Int64, IncomingRefBudget)] = [(1, 100, .links), (2, 1, .records), (0, 0, .records)]
+        for (links, records, budget) in limits {
+            switch try tx.incomingRefs(target: target, maxLinks: links, maxRecords: records) {
+            case .complete:
+                check(false, "expected exhaustion")
+            case .exhausted(let actual, let recordsExamined):
+                check(actual == budget && recordsExamined <= records, "typed exhaustion")
+            }
+        }
+        check(try complete(tx) == expected, "retry includes both scalar refs, excluding Keyword")
+        let invalid: [(String, Int64, Int64)] = [("invalid", 2, 100), (target, -1, 100), (target, 2, -1)]
+        for (id, links, records) in invalid {
+            check(errorText { _ = try tx.incomingRefs(target: id, maxLinks: links, maxRecords: records) }.hasPrefix("[API-017]"), "invalid arguments")
+        }
+        check(try complete(tx) == expected, "invalid arguments leave earlier writes")
+        try tx.rollback()
+        check(errorText { _ = try tx.incomingRefs(target: "invalid", maxLinks: -1, maxRecords: -1) }.hasPrefix("[API-018]"), "finished before validation")
+        try memory.withWriteTransaction { t in
+            if case .complete(let links, _) = try t.incomingRefs(target: target, maxLinks: 0, maxRecords: 0) {
+                check(links.isEmpty, "rollback discarded references")
+            } else { check(false, "expected complete-empty after rollback") }
+        }
+        do {
+            let db = try MiniGrafDb.open(path: incomingPath)
+            try db.withWriteTransaction { t in
+                _ = try t.execute(datalog: setup)
+                check(try complete(t) == expected, "lookup in withWriteTransaction")
+                try t.commit()
+                check(errorText { _ = try t.incomingRefs(target: target, maxLinks: 2, maxRecords: 100) }.hasPrefix("[API-018]"), "finished after commit")
+            }
+        }
+        let reopened = try MiniGrafDb.open(path: incomingPath)
+        try reopened.withWriteTransaction { t in
+            check(try complete(t) == expected, "commit survives reopen")
+            _ = try t.execute(datalog: "(retract [[#uuid \"\(source)\" :edge #uuid \"\(target)\"]])")
+            check(try complete(t) == [IncomingRef(source: source, attribute: ":other")], "staged retraction hides committed link")
+        }
+        try reopened.withWriteTransaction { t in
+            check(try complete(t) == expected, "scope rollback restores links")
+        }
+    }
+
+    func testIncomingRefsReentry() throws {
+        final class CallsItsTx: MiniGrafPredicate {
+            let tx: MiniGrafWriteTransaction
+            init(_ tx: MiniGrafWriteTransaction) { self.tx = tx }
+            func test(value: MiniGrafValue) throws -> Bool {
+                let arguments: [(String, Int64, Int64)] = [
+                    ("82958a33-8334-5ef8-ae38-de39ce3fab69", 2, 100), ("invalid", -1, -1),
+                ]
+                for (target, links, records) in arguments {
+                    do {
+                        _ = try tx.incomingRefs(target: target, maxLinks: links, maxRecords: records)
+                        return false
+                    } catch let error as MiniGrafError {
+                        if !error.message.hasPrefix("[INT-001]") { return false }
+                    }
+                }
+                return tx.isOpen()
+            }
+        }
+        let db = try MiniGrafDb.openInMemory()
+        _ = try db.execute(datalog: "(transact [[:probe :n 1]])")
+        try db.withWriteTransaction { tx in
+            try db.registerPredicate(name: "incoming?", predicate: CallsItsTx(tx))
+            XCTAssertEqual(try rows(tx.execute(datalog: "(query [:find ?n :where [?e :n ?n] [(incoming? ?n)]])")).count, 1)
+            try tx.commit()
+        }
+    }
 }
