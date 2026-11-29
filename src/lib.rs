@@ -1000,6 +1000,79 @@ impl MiniGrafDb {
     }
 }
 
+/// One incoming scalar reference (v3). Result order is unspecified.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct IncomingRef {
+    /// Canonical UUID string of the entity containing the reference.
+    pub source: String,
+    /// Attribute containing the reference.
+    pub attribute: String,
+}
+
+/// The budget that prevented complete discovery (v3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum IncomingRefBudget {
+    Links,
+    Records,
+}
+
+/// Complete incoming references, or exhaustion without a partial list (v3).
+/// Require `Complete` before deleting; retry or abandon on `Exhausted`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum IncomingRefs {
+    Complete {
+        links: Vec<IncomingRef>,
+        records_examined: i64,
+    },
+    Exhausted {
+        budget: IncomingRefBudget,
+        records_examined: i64,
+    },
+}
+
+impl IncomingRefs {
+    fn from_core(result: minigraf::IncomingRefs) -> Result<Self, MiniGrafError> {
+        let count = |n: usize| {
+            i64::try_from(n).map_err(|_| MiniGrafError::Other {
+                msg: "[INT-000] incoming-reference record count exceeds the JVM range".into(),
+            })
+        };
+        match result {
+            minigraf::IncomingRefs::Complete {
+                links,
+                records_examined,
+            } => Ok(Self::Complete {
+                links: links
+                    .into_iter()
+                    .map(|link| IncomingRef {
+                        source: link.source.to_string(),
+                        attribute: link.attribute,
+                    })
+                    .collect(),
+                records_examined: count(records_examined)?,
+            }),
+            minigraf::IncomingRefs::Exhausted {
+                budget,
+                records_examined,
+            } => Ok(Self::Exhausted {
+                budget: match budget {
+                    minigraf::IncomingRefBudget::Links => IncomingRefBudget::Links,
+                    minigraf::IncomingRefBudget::Records => IncomingRefBudget::Records,
+                    _ => {
+                        return Err(MiniGrafError::Other {
+                            msg: "[INT-000] unsupported incoming-reference budget".into(),
+                        });
+                    }
+                },
+                records_examined: count(records_examined)?,
+            }),
+            _ => Err(MiniGrafError::Other {
+                msg: "[INT-000] unsupported incoming-reference outcome".into(),
+            }),
+        }
+    }
+}
+
 /// A write transaction from `MiniGrafDb.begin_write`.
 ///
 /// `execute` runs one statement inside it: a `transact`/`retract` is staged
@@ -1008,14 +1081,15 @@ impl MiniGrafDb {
 /// statement that fails stages nothing and leaves the transaction open.
 /// `commit` applies everything as one transaction; `rollback` discards it.
 ///
-/// Once it committed (or failed to) or rolled back, it is finished: `execute` and `commit` fail with API-018, and `rollback` and
+/// Once it committed (or failed to) or rolled back, it is finished: `execute`,
+/// `incoming_refs` and `commit` fail with API-018, and `rollback` and
 /// freeing it do nothing. Freed while open, it rolls back. Each call runs
 /// whole: one used from two threads at once runs their calls one after the
 /// other. It may be used and finished on any thread; INT-001 stays on the
 /// thread that began it. It keeps its database open until it is freed.
 ///
 /// A user function cannot call the transaction whose statement it runs in:
-/// there `execute`, `commit` and `rollback` fail with INT-001 and change
+/// there `execute`, `incoming_refs`, `commit` and `rollback` fail with INT-001 and change
 /// nothing, and `is_open` is true.
 #[derive(uniffi::Object)]
 pub struct MiniGrafWriteTransaction {
@@ -1072,6 +1146,37 @@ impl MiniGrafWriteTransaction {
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
         let _running = Running(&self.running);
         Ok(query_result_to_json(tx.execute(&datalog)?))
+    }
+
+    /// Discover incoming scalar references in the current write view (v3).
+    /// Earlier statements are visible; this lookup stages nothing. Only stored
+    /// top-level Ref values count, excluding Keywords, Strings, set members and
+    /// derived facts. Valid time is ignored, including future and expired
+    /// assertions; the newest assertion or retraction decides whether a link lives.
+    ///
+    /// `max_links` bounds distinct pairs; `max_records` bounds fact versions
+    /// examined across all layers, including superseded versions, retractions
+    /// and lookahead. Zero is a real limit. Exhaustion contains no partial list:
+    /// require `Complete` before deleting, or retry with larger budgets.
+    ///
+    /// Callback reentry is INT-001 before locking; a finished transaction is
+    /// API-018 before argument validation. Invalid UUIDs and negative or
+    /// unrepresentable budgets are API-017. Read failures remain errors.
+    pub fn incoming_refs(
+        &self,
+        target: String,
+        max_links: i64,
+        max_records: i64,
+    ) -> Result<IncomingRefs, MiniGrafError> {
+        self.refuse_own_statement()?;
+        let mut guard = lock(&self.inner)?;
+        let tx = guard.as_mut().ok_or_else(finished)?;
+        let target = parse_uuid(&target, "incoming-reference target")?;
+        let limits = minigraf::IncomingRefLimits::new(
+            to_usize(max_links, "max_links")?,
+            to_usize(max_records, "max_records")?,
+        );
+        IncomingRefs::from_core(tx.incoming_refs(target, limits)?)
     }
 
     /// Commit every staged change as one transaction. A commit that fails
@@ -2787,10 +2892,18 @@ mod tests {
     impl MiniGrafPredicate for CallsItsTx {
         fn test(&self, _value: MiniGrafValue) -> Result<bool, MiniGrafUdfError> {
             let tx = self.tx.lock().expect("tx").clone().expect("a transaction");
-            let calls: [(&'static str, Result<(), MiniGrafError>); 3] = [
+            let calls: [(&'static str, Result<(), MiniGrafError>); 5] = [
                 ("execute", tx.execute(NAMES.into()).map(|_| ())),
                 ("commit", tx.commit()),
                 ("rollback", tx.rollback()),
+                (
+                    "incoming_refs",
+                    tx.incoming_refs(INCOMING_TARGET.into(), 2, 100).map(|_| ()),
+                ),
+                (
+                    "incoming_refs_invalid",
+                    tx.incoming_refs("invalid".into(), -1, -1).map(|_| ()),
+                ),
             ];
             let mut first = None;
             let mut seen = self.seen.lock().expect("seen");
@@ -2840,7 +2953,7 @@ mod tests {
             .expect("the function swallowed the refusals");
         assert_eq!(names_of(&rows), ["Alice", "Bob", "Carol"]);
         let seen = udf.seen.lock().expect("seen");
-        assert_eq!(seen.len(), 12, "four calls for each of three rows");
+        assert_eq!(seen.len(), 18, "six calls for each of three rows");
         for (name, text) in seen.iter() {
             if *name == "is_open" {
                 assert_eq!(text, "true", "open while its statement runs");
@@ -2968,5 +3081,153 @@ mod tests {
         assert_eq!(db_names(&db), ["Alice", "Bob", "Carol", "Dave"]);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const INCOMING_TARGET: &str = "82958a33-8334-5ef8-ae38-de39ce3fab69";
+    const INCOMING_SOURCE: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+    fn incoming_setup(tx: &MiniGrafWriteTransaction) {
+        tx.execute(format!(
+            r#"(transact [[#uuid "{INCOMING_SOURCE}" :edge #uuid "{INCOMING_TARGET}"]
+                         [#uuid "{INCOMING_SOURCE}" :other #uuid "{INCOMING_TARGET}"]
+                         [:alias :edge :target] [:text :edge "{INCOMING_TARGET}"]
+                         [:set :edge #{{#uuid "{INCOMING_TARGET}"}}]])"#
+        ))
+        .expect("stage references");
+    }
+
+    fn assert_incoming(tx: &MiniGrafWriteTransaction) {
+        let limit = i64::try_from(usize::MAX).unwrap_or(i64::MAX);
+        let result = tx
+            .incoming_refs(INCOMING_TARGET.to_uppercase(), limit, limit)
+            .expect("lookup");
+        let IncomingRefs::Complete {
+            links,
+            records_examined,
+        } = result
+        else {
+            panic!("expected complete");
+        };
+        assert_eq!(links.len(), 2);
+        assert!(
+            links.iter().all(|link| link.source == INCOMING_SOURCE),
+            "canonical source UUIDs"
+        );
+        let attributes: std::collections::BTreeSet<_> =
+            links.iter().map(|link| link.attribute.as_str()).collect();
+        assert_eq!(
+            attributes,
+            std::collections::BTreeSet::from([":edge", ":other"])
+        );
+        assert!(records_examined >= 2);
+    }
+
+    #[test]
+    fn incoming_refs_typed_outcomes_and_retry() {
+        let db = MiniGrafDb::open_in_memory().expect("open");
+        let tx = db.begin_write().expect("begin");
+        assert!(
+            matches!(tx.incoming_refs(INCOMING_TARGET.into(), 0, 0).expect("empty"),
+            IncomingRefs::Complete { links, records_examined: 0 } if links.is_empty())
+        );
+        incoming_setup(&tx);
+        assert_incoming(&tx);
+        assert!(matches!(
+            tx.incoming_refs(INCOMING_TARGET.into(), 1, 100)
+                .expect("links"),
+            IncomingRefs::Exhausted {
+                budget: IncomingRefBudget::Links,
+                records_examined: 2
+            }
+        ));
+        assert!(matches!(
+            tx.incoming_refs(INCOMING_TARGET.into(), 2, 1)
+                .expect("records"),
+            IncomingRefs::Exhausted {
+                budget: IncomingRefBudget::Records,
+                records_examined: 1
+            }
+        ));
+        assert!(matches!(
+            tx.incoming_refs(INCOMING_TARGET.into(), 0, 0)
+                .expect("zero"),
+            IncomingRefs::Exhausted {
+                budget: IncomingRefBudget::Records,
+                records_examined: 0
+            }
+        ));
+        assert_incoming(&tx);
+        tx.rollback().expect("rollback");
+        let next = db.begin_write().expect("begin");
+        assert!(
+            matches!(next.incoming_refs(INCOMING_TARGET.into(), 0, 0).expect("empty after rollback"),
+            IncomingRefs::Complete { links, records_examined: 0 } if links.is_empty())
+        );
+    }
+
+    #[test]
+    fn incoming_refs_commit_reopen_and_rollback() {
+        let dir = temp_dir("incoming");
+        let path = graph(&dir, "g");
+        {
+            let db = MiniGrafDb::open(path.clone()).expect("open");
+            let tx = db.begin_write().expect("begin");
+            incoming_setup(&tx);
+            assert_incoming(&tx);
+            tx.commit().expect("commit");
+            assert_eq!(
+                code(&err(tx.incoming_refs(INCOMING_TARGET.into(), 2, 100))),
+                "API-018"
+            );
+            db.checkpoint().expect("checkpoint");
+        }
+        {
+            let db = MiniGrafDb::open(path).expect("reopen");
+            let tx = db.begin_write().expect("begin");
+            assert_incoming(&tx);
+            tx.execute(format!(
+                r#"(retract [[#uuid "{INCOMING_SOURCE}" :edge #uuid "{INCOMING_TARGET}"]])"#
+            ))
+            .expect("retract");
+            assert!(
+                matches!(tx.incoming_refs(INCOMING_TARGET.into(), 2, 100).expect("lookup"),
+                IncomingRefs::Complete { links, .. } if links.len() == 1 && links[0].attribute == ":other")
+            );
+            tx.rollback().expect("rollback");
+            assert_eq!(
+                code(&err(tx.incoming_refs("invalid".into(), -1, -1))),
+                "API-018"
+            );
+            let next = db.begin_write().expect("begin");
+            assert_incoming(&next);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn incoming_refs_invalid_arguments() {
+        let db = MiniGrafDb::open_in_memory().expect("open");
+        let tx = db.begin_write().expect("begin");
+        for (target, links, records) in [
+            ("invalid", 1, 1),
+            (INCOMING_TARGET, -1, 1),
+            (INCOMING_TARGET, 1, -1),
+        ] {
+            let error = err(tx.incoming_refs(target.into(), links, records));
+            assert!(matches!(error, MiniGrafError::Api { .. }));
+            assert_eq!(code(&error), "API-017");
+        }
+        #[cfg(target_pointer_width = "32")]
+        for (links, records) in [(i64::MAX, 1), (1, i64::MAX)] {
+            assert_eq!(
+                code(&err(tx.incoming_refs(
+                    INCOMING_TARGET.into(),
+                    links,
+                    records
+                ))),
+                "API-017"
+            );
+        }
+        assert!(tx.is_open());
     }
 }
