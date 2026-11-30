@@ -1,70 +1,98 @@
 name: Verify published
 
-# Resolves MinigrafKit <version> with Swift Package Manager into an empty app
-# package, as a user would, and runs the consumer test on an iOS simulator. A
-# failure means a broken release is public: the run fails and an issue
-# labelled release-broken is opened (or commented on, if one is open for this
-# version).
-
 on:
   workflow_call:
     inputs:
       version:
+        description: Swift version (unprefixed SemVer)
         required: true
         type: string
-      ref:
-        description: 'Ref whose consumer-test/ to run (release.yml passes the source tag)'
+      tag:
+        description: Original core tag, for diagnostics
         required: false
         type: string
         default: ''
+      ref:
+        description: Source commit whose consumer contract to run
+        required: false
+        type: string
+        default: ''
+      report-failure:
+        required: false
+        type: boolean
+        default: true
   workflow_dispatch:
     inputs:
       version:
-        description: 'Published version (e.g. 2.0.9)'
+        description: Published Swift version (e.g. 3.0.0-alpha)
         required: true
         type: string
-      ref:
-        description: 'Ref whose consumer-test/ to run (default: the branch dispatched from)'
+      tag:
+        description: Core tag (e.g. v3.0.0-alpha)
         required: false
         type: string
-        default: ''
+      ref:
+        description: Source commit whose consumer contract to run
+        required: false
+        type: string
+      report-failure:
+        description: Report a broken production release
+        type: boolean
+        default: true
 
 permissions:
   contents: read
-  issues: write
 
 jobs:
   verify:
-    name: Consumer test from the release (iOS simulator)
+    name: Consumer test from GitHub Release (iOS simulator)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
-      - name: Run consumer test
-        run: bash consumer-test/run.sh registry ${{ inputs.version }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run exact-version registry consumer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
+          CONSUMER_MODE: registry
+          LEG: macos-15
+        run: python W/.github/swift_release.py consumer
 
   report:
     name: Report broken release
     needs: verify
-    if: failure()
+    if: failure() && inputs.report-failure
     runs-on: ubuntu-latest
+    permissions:
+      issues: write
     steps:
-      - name: Open or update the release-broken issue
-        env:
+      - env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           gh label create release-broken --repo "$REPO" --color B60205 \
             --description "A published release does not install or run" --force
-          TITLE="v$VERSION published but unusable: consumer test failed (SPM)"
-          BODY="The consumer test failed against MinigrafKit $VERSION resolved with Swift Package Manager. Run: $RUN_URL"
+          TITLE="Release $TAG / Swift $VERSION: consumer test failed"
+          BODY="Exact-version consumer verification failed. Run: $RUN_URL"
           NUMBER=$(gh issue list --repo "$REPO" --label release-broken --state open \
-            --search "\"v$VERSION published\" in:title" --json number -q '.[0].number')
+            --search "\"$VERSION\" in:title" --json number -q '.[0].number')
           if [ -n "$NUMBER" ]; then
             gh issue comment "$NUMBER" --repo "$REPO" --body "$BODY"
           else
-            gh issue create --repo "$REPO" --title "$TITLE" --label bug --label release-broken --body "$BODY"
+            gh issue create --repo "$REPO" --title "$TITLE" --label release-broken --body "$BODY"
           fi

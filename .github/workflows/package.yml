@@ -1,9 +1,5 @@
 name: Package
 
-# Builds the xcframework zip exactly as the release publishes it, plus the
-# generated Swift sources the release commits to swift-releases, and uploads
-# both as dist-xcframework.
-
 on:
   workflow_call:
     inputs:
@@ -14,6 +10,18 @@ on:
       version:
         required: true
         type: string
+      prepared-artifact:
+        required: false
+        type: string
+        default: ''
+      artifact-suffix:
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   xcframework:
@@ -22,47 +30,61 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
-
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/swift_release.py materialize
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
-
-      - name: Build iOS device library
-        run: cargo build --target aarch64-apple-ios --release
-
-      - name: Build iOS simulator library
-        run: cargo build --target aarch64-apple-ios-sim --release
-
-      - name: Build iOS x86_64 simulator library
-        run: cargo build --target x86_64-apple-ios --release
-
-      - name: Create universal iOS simulator library
+      - name: Validate artifact version and all build graphs
+        env:
+          VERSION: ${{ inputs.version }}
+          RUST_TARGETS: aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+          PROVENANCE_FILE: dist/provenance-macos-15.json
+        run: |
+          python W/.github/swift_release.py archive-version
+          python W/.github/swift_release.py guard
+      - name: Build device and simulator libraries
+        run: |
+          python W/.github/swift_release.py build --cargo-args build --target aarch64-apple-ios --release
+          python W/.github/swift_release.py build --cargo-args build --target aarch64-apple-ios-sim --release
+          python W/.github/swift_release.py build --cargo-args build --target x86_64-apple-ios --release
+      - name: Create universal simulator library
+        working-directory: source
         run: |
           lipo -create \
             target/aarch64-apple-ios-sim/release/libminigraf_ffi.a \
             target/x86_64-apple-ios/release/libminigraf_ffi.a \
             -output libminigraf_ffi_sim_universal.a
-
+          lipo -verify_arch arm64 x86_64 libminigraf_ffi_sim_universal.a
       - name: Generate Swift bindings
-        run: |
-          mkdir -p generated
-          cargo run --bin uniffi-bindgen -- generate \
-            --library target/aarch64-apple-ios/release/libminigraf_ffi.a \
-            --language swift \
-            --out-dir generated/
-
-      # Clang finds a module in a header directory only through a file named
-      # module.modulemap. Under its generated name (minigraf_ffiFFI.modulemap)
-      # `canImport(minigraf_ffiFFI)` is false and minigraf_ffi.swift does not
-      # compile, which broke every release up to 2.0.8.
+        run: >-
+          python W/.github/swift_release.py build --cargo-args run --bin uniffi-bindgen -- generate
+          --library target/aarch64-apple-ios/release/libminigraf_ffi.a --language swift --out-dir generated
       - name: Prepare headers for xcframework
+        working-directory: source
         run: |
           mkdir -p includes
           cp generated/*.h includes/
           cp generated/minigraf_ffiFFI.modulemap includes/module.modulemap
-
       - name: Assemble xcframework
+        working-directory: source
         env:
           VERSION: ${{ inputs.version }}
         run: |
@@ -71,16 +93,17 @@ jobs:
             -headers includes/ \
             -library libminigraf_ffi_sim_universal.a \
             -headers includes/ \
-            -output "MinigrafKit.xcframework"
-          mkdir -p dist/Sources
-          zip -qr "dist/MinigrafKit-v$VERSION.xcframework.zip" MinigrafKit.xcframework
-          # Only the Swift file goes into the MinigrafKit target; the header
-          # and the module map reach the compiler through the xcframework.
-          cp generated/*.swift dist/Sources/
-          ls -lR dist
-
+            -output MinigrafKit.xcframework
+          mkdir -p ../dist/Sources
+          zip -qr "../dist/MinigrafKit-v$VERSION.xcframework.zip" MinigrafKit.xcframework
+          cp generated/*.swift ../dist/Sources/
+      - name: Record the generated SwiftPM tree with the exact URL and checksum
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python W/.github/swift_release.py assemble
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-xcframework
+          name: dist-xcframework-${{ inputs.artifact-suffix || github.run_attempt }}-macos-15
           path: dist/
           if-no-files-found: error
+          retention-days: 90

@@ -317,11 +317,67 @@ cargo run --bin uniffi-bindgen -- generate \
 
 ## Cascade release
 
-This repo receives a `core-release` repository_dispatch from the minigraf monorepo
-cascade whenever a new version of the `minigraf` core crate is published. The release
-workflow pins the new version, builds the xcframework for iOS device and simulator,
-zips it, updates `Package.swift` on the `swift-releases` branch, tags that commit with the
-semver tag SPM resolves, and creates a GitHub Release with the xcframework.
+The default branch's `release.yml` receives `core-release` with the full core tag
+in `client_payload.version`. After the #937 branch move, 3.x builds and updates
+`main`; 2.x builds and updates `v2.x`. A missing source branch fails without a
+fallback. Production manual recovery must use the default branch's workflow.
+The current 2.x default branch needs its pre-move guard until #937; keep
+`swift-releases` and its history through the move.
+
+The workflow converts the core dependency to the exact crates.io version,
+preserves its feature settings, and verifies the lockfile and resolved feature
+graph before locked builds. The workflow commit supplies release control code;
+the selected source commit supplies its Rust tests, Swift wrappers, README and
+consumer contract. Both source lines package iOS device and universal simulator
+libraries and run the iOS consumer. Source with the 3.x API also requires the
+macOS Swift bindings test. Universal slices are checked for presence; the
+consumer executes on the runner's selected simulator.
+
+Tags such as `v3.0.0-alpha`, `v3.0.0-beta2` and `v3.0.0-rc1` retain their suffix
+in the xcframework filename and URL. `source-<tag>` identifies the tested,
+prepared source commit. The SemVer tag identifies a separate generated commit
+on `swift-releases`, containing `Package.swift` with the exact zip URL and
+SHA256, the generated Swift sources, and that source line's wrappers. The
+workflow preserves publication-branch ancestry and never force-pushes it.
+Prerelease READMEs use `exact: "3.0.0-alpha"`; stable releases restore `from:`.
+GitHub prereleases are classified explicitly, and stable maintenance releases
+below the highest released stable major are not marked Latest.
+
+To recover, rerun the default workflow with the same full tag, for example:
+
+```sh
+gh workflow run release.yml --ref main -f version=v3.0.0-alpha
+```
+
+Do not delete or move either tag. Recovery uses the source tag's tested identity,
+even if the source branch has advanced. Original artifacts, source bundle,
+generated package, provenance and consumer evidence are retained as an immutable
+Actions artifact for **90 days**, subject to repository retention settings. The
+source tag records the original run, artifact ID and digest. Missing or expired
+evidence, mismatched source/package contents, or conflicting public asset bytes
+cause a recovery conflict before further publication. A tagged package whose zip
+was never uploaded can upload only its original matching zip. Existing matching
+assets are left in place; release classification is repaired even on a no-upload
+retry. Every successful retry ends with the exact-version SwiftPM consumer test.
+Production publication or recovery failures retain `release-broken` reporting.
+
+Runs for one tag are serialized. All versions additionally share the
+`swift-releases` publication lock, covering branch/tag updates and GitHub release
+classification. Running jobs are not canceled; GitHub may replace an older
+pending job, which must be dispatched again if still needed.
+
+A manual rehearsal uses the same preparation, package and consumer path without
+public writes. Before the move, use `rehearsal=true`, `version=v3.0.0-alpha`,
+`source_alias=v3` and `candidate=<exact 40-character core SHA>`; for the maintenance
+line use `version=v2.0.12`, `source_alias=main` and no candidate. Only explicit
+manual rehearsals accept aliases or a candidate. The candidate's actual crate
+version is recorded separately from the artifact label. Prepared commits travel
+in Git bundles, so no temporary remote refs need cleanup. The summary records
+the workflow/source/prepared commits, routing, dependency provenance, artifact
+and generated-source digests, and consumer results. Rehearsal never changes
+source branches, `swift-releases`, tags, releases, assets, registries or issues.
+The coordinated two-line rehearsal and post-move routing check are required
+before production publication.
 
 ## License
 
