@@ -1,16 +1,31 @@
-"""Read-only release evidence and registry access."""
+"""Release process and evidence helpers."""
 
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import stat
+import shutil
+import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 
 from release import ReleaseError
+
+
+def run(args, cwd=None, **kwargs):
+    if sys.platform == 'win32':
+        tool = os.fspath(args[0])
+        if os.path.dirname(tool) and cwd is not None:
+            tool = os.path.abspath(os.path.join(cwd, tool))
+        executable = shutil.which(tool, path=kwargs.get('env', os.environ).get('PATH'))
+        if executable is None:
+            raise ReleaseError(f'executable not found on PATH: {tool}')
+        args = [executable, *args[1:]]
+    return subprocess.run(args, cwd=cwd, **kwargs)
 
 
 def read_bytes(url, absent_ok=False):
@@ -86,6 +101,10 @@ def pypi_files(project, pep440):
 def sha256(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def text_sha256(path):
+    return hashlib.sha256(Path(path).read_bytes().replace(b'\r\n', b'\n')).hexdigest()
 
 
 def digests(root, pattern):

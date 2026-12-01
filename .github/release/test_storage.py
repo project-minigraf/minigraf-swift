@@ -72,5 +72,20 @@ class ArtifactFiles(unittest.TestCase):
             self.assertEqual((root / 'identity.json').read_text(), '{\n  "a": 1,\n  "b": 2\n}\n')
 
 
+class SourceDigests(unittest.TestCase):
+    def test_only_git_eol_conversion_is_ignored_and_artifacts_stay_byte_exact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'Cargo.lock'
+            path.write_bytes(b'abc\n')
+            expected = 'edeaaff3f1774ad2888673770c6d64097e391bc362d7d6fb34982ddf0efd18cb'
+            self.assertEqual(storage.text_sha256(path), expected)
+            path.write_bytes(b'abc\r\n')
+            self.assertEqual(storage.text_sha256(path), expected)
+            self.assertNotEqual(storage.sha256(path), expected)
+            for changed in [b'abc', b'abc\r', b'abc \n', b'abc\n\n', b'abd\n']:
+                path.write_bytes(changed)
+                self.assertNotEqual(storage.text_sha256(path), expected)
+
+
 if __name__ == '__main__':
     unittest.main()
