@@ -1,44 +1,98 @@
-name: CI
+name: Swift CI
 
 on:
   push:
-    branches: [main, v3]
+    branches: [main, v2.x, v3]
   pull_request:
   workflow_call:
     inputs:
       ref:
-        description: 'Git ref to test (release.yml passes the pinned release tag)'
+        description: Source commit (independent of the workflow commit)
         required: false
         type: string
         default: ''
       version:
-        description: 'Version in the xcframework zip name (release.yml passes the release version)'
+        description: XCFramework version (unprefixed SemVer)
         required: false
         type: string
         default: '0.0.0-ci'
+      prepared-artifact:
+        description: Prepared source bundle and release plan
+        required: false
+        type: string
+        default: ''
+      artifact-suffix:
+        description: Preparation attempt, retained when only failed jobs are retried
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GIT_CONFIG_COUNT: '2'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+  GIT_CONFIG_KEY_1: core.eol
+  GIT_CONFIG_VALUE_1: lf
 
 jobs:
-  rust-test:
+  release-fixtures:
+    name: Release helper fixtures
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m unittest discover -s .github/release -v
+      - run: python -m unittest discover -s .github -p test_swift_release.py -v
 
-  # Builds the xcframework zip and the generated Swift sources as the release
-  # publishes them.
+  test:
+    name: Rust tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/swift_release.py materialize
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify resolved source before building
+        run: python W/.github/swift_release.py guard
+      - name: Build and test
+        run: python W/.github/swift_release.py test
+
   package:
     name: Package
     uses: ./.github/workflows/package.yml
     with:
       ref: ${{ inputs.ref }}
       version: ${{ inputs.version || '0.0.0-ci' }}
+      prepared-artifact: ${{ inputs.prepared-artifact || '' }}
+      artifact-suffix: ${{ inputs.artifact-suffix || '' }}
 
-  # An SPM app package depending on MinigrafKit, assembled as swift-releases
-  # will be, runs the README quick start and the consumer contract on an iOS
-  # simulator.
   consumer:
     name: Consumer test (iOS simulator)
     needs: package
@@ -46,33 +100,114 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/swift_release.py materialize
       - uses: actions/download-artifact@v4
         with:
-          name: dist-xcframework
-          path: dist-xcframework
-      - name: Run consumer test
-        run: bash consumer-test/run.sh local dist-xcframework ${{ inputs.version || '0.0.0-ci' }}
+          github-token: ${{ github.token }}
+          pattern: dist-xcframework-${{ inputs.artifact-suffix || github.run_attempt }}-*
+          path: dist
+          merge-multiple: true
+      - name: Run source line's consumer contract
+        env:
+          VERSION: ${{ inputs.version || '0.0.0-ci' }}
+          LEG: macos-15
+        run: python W/.github/swift_release.py consumer
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: consumer-${{ inputs.artifact-suffix || github.run_attempt }}-macos-15
+          path: receipts/*.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 90
 
-  # Compiles the generated Swift bindings with Sources/MinigrafKit and runs
-  # Tests/swift/main.swift against a macOS build of the shim.
+  readme-sync:
+    name: README quick start matches the consumer test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/swift_release.py materialize
+      - working-directory: source
+        run: python -I consumer-test/readme_sync.py README.md consumer-test/App/Tests/ConsumerTests/QuickstartTests.swift
+
   swift-test:
-    name: Swift bindings test (macOS)
+    name: Swift bindings test (macOS, when supported by source)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/swift_release.py materialize
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build shim (release)
-        run: cargo build --release
-      - name: Generate Swift bindings
-        run: |
-          cargo run --release --bin uniffi-bindgen -- generate \
-            --library target/release/libminigraf_ffi.dylib \
-            --language swift \
-            --out-dir build/swift
+      - name: Require bindings checks on the 3.x source tree
+        id: swift
+        run: python W/.github/swift_release.py swift-test
+      - if: steps.swift.outputs.required == 'true'
+        run: python W/.github/swift_release.py guard
+      - if: steps.swift.outputs.required == 'true'
+        run: python W/.github/swift_release.py build --cargo-args build --release
+      - name: Generate bindings with the locked graph
+        if: steps.swift.outputs.required == 'true'
+        run: >-
+          python W/.github/swift_release.py build --cargo-args run --release --bin uniffi-bindgen -- generate
+          --library target/release/libminigraf_ffi.dylib --language swift --out-dir build/swift
       - name: Compile and run Swift tests
+        if: steps.swift.outputs.required == 'true'
+        working-directory: source
         run: |
           swiftc -module-name MinigrafKit \
             -I build/swift \
@@ -81,12 +216,3 @@ jobs:
             build/swift/minigraf_ffi.swift Sources/MinigrafKit/*.swift Tests/swift/main.swift \
             -o build/swift-test
           DYLD_LIBRARY_PATH=target/release ./build/swift-test
-
-  readme-sync:
-    name: README quick start matches the consumer test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-      - run: python3 -I consumer-test/readme_sync.py README.md consumer-test/App/Tests/ConsumerTests/QuickstartTests.swift
