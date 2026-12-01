@@ -155,7 +155,7 @@ class EvidenceRecovery(unittest.TestCase):
 class CargoResolution(unittest.TestCase):
     def test_unplanned_guard_accepts_both_source_lines(self):
         from test_release import lock_fixture, graph_fixture
-        sha = 'b6245cc2c6f75d5493bd0d05673477414990c72f'
+        sha = '38b10383d6c94c1ae39091ef34e75f68d3d8c76f'
         git_source = f'git+{pipeline.SETTINGS["core_url"]}?rev={sha}#{sha}'
         cases = [
             ('"2.0.12"', '2.0.12', release.CRATES_IO, 'registry'),
