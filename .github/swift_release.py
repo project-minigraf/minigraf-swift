@@ -34,7 +34,7 @@ def archive_digests(root):
 
 
 def swift_digests(root):
-    return {p.relative_to(root).as_posix(): storage.sha256(p)
+    return {p.relative_to(root).as_posix(): storage.text_sha256(p)
             for directory in ['Sources', 'SwiftPackage']
             for p in sorted((root / directory).rglob('*')) if p.is_file()}
 
@@ -92,12 +92,12 @@ def check_package(dist, semver, repository):
     if not generated:
         raise ReleaseError('recovery-conflict: missing generated Swift sources')
     for path in generated:
-        if path.read_bytes() != (dist / 'SwiftPackage/Sources/MinigrafKit' / path.name).read_bytes():
+        if storage.text_sha256(path) != storage.text_sha256(dist / 'SwiftPackage/Sources/MinigrafKit' / path.name):
             raise ReleaseError(f'recovery-conflict: generated source {path.name} differs')
 
 
 def check_swift_tree(source, commit, dist):
-    expected = {p.relative_to(dist / 'SwiftPackage').as_posix(): p.read_bytes()
+    expected = {p.relative_to(dist / 'SwiftPackage').as_posix(): storage.text_sha256(p)
                 for p in (dist / 'SwiftPackage').rglob('*') if p.is_file()}
     entries = command(['git', 'ls-tree', '-r', commit, '--', 'Package.swift', 'Sources/MinigrafKit'],
                       cwd=source, capture=True).splitlines()
@@ -107,7 +107,8 @@ def check_swift_tree(source, commit, dist):
         mode, kind, blob = metadata.split()
         if mode != '100644' or kind != 'blob':
             raise ReleaseError(f'recovery-conflict: {commit}:{path} is not a regular Swift package file')
-        actual[path] = subprocess.check_output(['git', 'cat-file', 'blob', blob], cwd=source)
+        data = storage.run(['git', 'cat-file', 'blob', blob], cwd=source, check=True, stdout=subprocess.PIPE).stdout
+        actual[path] = hashlib.sha256(data.replace(b'\r\n', b'\n')).hexdigest()
     if actual != expected:
         differing = sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
         raise ReleaseError(f'recovery-conflict: {commit} Swift package differs: {differing}')
@@ -147,9 +148,9 @@ def publish_swift_tree(plan, source, dist):
 def build(source, args):
     if not args or args[0] not in {'test', 'build', 'run'}:
         raise ReleaseError(f'unsupported Cargo build arguments: {args!r}')
-    lock = storage.sha256(source / 'Cargo.lock')
+    lock = storage.text_sha256(source / 'Cargo.lock')
     command(['cargo', args[0], '--locked', *args[1:]], cwd=source)
-    if storage.sha256(source / 'Cargo.lock') != lock:
+    if storage.text_sha256(source / 'Cargo.lock') != lock:
         raise ReleaseError('Cargo.lock changed during locked build')
 
 
@@ -231,7 +232,7 @@ def publish_release(plan, target, source=None):
 
 
 def command(args, cwd=None, capture=False):
-    result = subprocess.run(args, cwd=cwd, text=True, check=True,
+    result = storage.run(args, cwd=cwd, text=True, check=True,
                             stdout=subprocess.PIPE if capture else None)
     return result.stdout.strip() if capture else None
 
@@ -363,7 +364,7 @@ def check_source(source, target, plan=None):
 
 
 def is_ancestor(source, ancestor, descendant):
-    result = subprocess.run(['git', 'merge-base', '--is-ancestor', ancestor, descendant], cwd=source)
+    result = storage.run(['git', 'merge-base', '--is-ancestor', ancestor, descendant], cwd=source)
     if result.returncode not in (0, 1):
         raise ReleaseError(f'git ancestry check failed for {ancestor} in {descendant}')
     return result.returncode == 0
@@ -395,14 +396,14 @@ def prepare(plan, source, transport):
         command(['git', 'config', 'user.email', 'github-actions[bot]@users.noreply.github.com'], cwd=source)
         stamp_swift(source, plan)
         command(['git', 'add', 'Cargo.toml', 'Cargo.lock', 'README.md'], cwd=source)
-        diff = subprocess.run(['git', 'diff', '--cached', '--quiet'], cwd=source)
+        diff = storage.run(['git', 'diff', '--cached', '--quiet'], cwd=source)
         if diff.returncode == 1:
             command(['git', 'commit', '-m', f"chore: release {plan['tag']}"], cwd=source)
         elif diff.returncode != 0:
             raise ReleaseError('git diff failed before release preparation')
         plan['prepared_sha'] = command(['git', 'rev-parse', 'HEAD'], cwd=source, capture=True)
         command(['git', 'bundle', 'create', str((transport / 'source.bundle').resolve()), 'HEAD'], cwd=source)
-    plan['lock_digest'] = storage.sha256(source / 'Cargo.lock')
+    plan['lock_digest'] = storage.text_sha256(source / 'Cargo.lock')
     storage.write_json(transport / 'plan.json', plan)
     return plan
 
@@ -453,7 +454,7 @@ def materialize(source, prepared):
     command(['git', 'fetch', str((prepared / 'source.bundle').resolve()), 'HEAD'], cwd=source)
     command(['git', 'checkout', '--detach', plan['prepared_sha']], cwd=source)
     if (command(['git', 'rev-parse', 'HEAD'], cwd=source, capture=True) != plan['prepared_sha']
-            or storage.sha256(source / 'Cargo.lock') != plan['lock_digest']):
+            or storage.text_sha256(source / 'Cargo.lock') != plan['lock_digest']):
         raise ReleaseError('prepared commit or Cargo.lock does not match release plan')
 
 
@@ -496,7 +497,7 @@ def guard_build(args, plan):
         if dependency is not None and current != dependency:
             raise ReleaseError(f'minigraf: differing provenance for {target}')
         dependency = current
-    if plan and (dependency != plan['dependency'] or storage.sha256(args.source / 'Cargo.lock') != plan['lock_digest']):
+    if plan and (dependency != plan['dependency'] or storage.text_sha256(args.source / 'Cargo.lock') != plan['lock_digest']):
         raise ReleaseError('minigraf: build graph or Cargo.lock differs from prepared evidence')
     if os.environ.get('PROVENANCE_FILE'):
         storage.write_json(os.environ['PROVENANCE_FILE'], dict(dependency=dependency,
@@ -526,7 +527,10 @@ def main():
     parser.add_argument('--dist', type=Path, default=Path('dist'))
     parser.add_argument('--receipts', type=Path, default=Path('receipts'))
     parser.add_argument('--evidence', type=Path, default=Path('evidence'))
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    split = argv.index('--cargo-args') if '--cargo-args' in argv else len(argv)
+    args = parser.parse_args(argv[:split])
+    args.cargo_args = argv[split + 1:]
     plan = load_plan(args.prepared / 'plan.json')
     stage = args.stage
     if stage == 'plan':

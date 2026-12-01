@@ -492,6 +492,26 @@ class SwiftGit(unittest.TestCase):
     def refs(self):
         return self.git('ls-remote', 'origin')
 
+
+    def test_swift_evidence_and_git_tree_ignore_only_checkout_eol(self):
+        (self.dist / 'Sources/minigraf_ffi.swift').write_bytes(b'generated\n')
+        self.package()
+        (self.dist / 'SwiftPackage/Sources/MinigrafKit/Wrapper.swift').write_bytes(b'wrapper\n')
+        commit = pipeline.publish_swift_tree(self.plan, self.source, self.dist)
+        expected = pipeline.swift_digests(self.dist)
+        for directory in ['Sources', 'SwiftPackage']:
+            for path in (self.dist / directory).rglob('*'):
+                if path.is_file():
+                    path.write_bytes(path.read_bytes().replace(b'\n', b'\r\n'))
+        self.assertEqual(pipeline.swift_digests(self.dist), expected)
+        pipeline.check_swift_tree(self.source, commit, self.dist)
+        (self.dist / 'Sources/minigraf_ffi.swift').write_bytes(b'generated\n')
+        pipeline.check_package(self.dist, self.plan['semver'], self.plan['repository'])
+        wrapper = self.dist / 'SwiftPackage/Sources/MinigrafKit/Wrapper.swift'
+        wrapper.write_bytes(b'changed\r\n')
+        with self.assertRaisesRegex(release.ReleaseError, 'Wrapper.swift'):
+            pipeline.check_swift_tree(self.source, commit, self.dist)
+
     def test_package_identity_contains_exact_url_checksum_generated_sources_and_wrappers(self):
         self.package()
         package = self.dist / 'SwiftPackage'
@@ -744,3 +764,101 @@ class BuildGraph(unittest.TestCase):
             with patch.dict(os.environ, {'RUST_TARGETS': 'aarch64-apple-ios', 'PROVENANCE_FILE': ''}), patch('subprocess.run', side_effect=run):
                 pipeline.guard_build(SimpleNamespace(source=source), None)
             self.assertEqual(targets, ['aarch64-apple-ios', 'x86_64-apple-darwin'])
+
+
+class CrossPlatformExecution(unittest.TestCase):
+    def test_windows_commands_use_the_path_selected_executable(self):
+        import sys
+        for tool in ['python', 'python3', 'bash', 'npm', 'npx', 'cargo', 'rustc', 'git', 'gh', 'maturin']:
+            resolved = 'C:/selected tools/' + tool + ('.cmd' if tool in {'npm', 'npx'} else '.exe')
+            def spawn(args, **kwargs):
+                if args[0] != resolved:
+                    raise FileNotFoundError('Windows selected an application-directory or System32 executable')
+                return subprocess.CompletedProcess(args, 0, 'selected PATH tool\n')
+            with self.subTest(tool=tool), patch.object(sys, 'platform', 'win32'), \
+                    patch('shutil.which', return_value=resolved), patch('subprocess.run', side_effect=spawn):
+                self.assertEqual(pipeline.command([tool, '--version'], capture=True), 'selected PATH tool')
+
+    def test_missing_windows_tool_fails_before_spawning(self):
+        import sys
+        with patch.object(sys, 'platform', 'win32'), patch('shutil.which', return_value=None), \
+                patch('subprocess.run', side_effect=AssertionError('must not spawn')):
+            with self.assertRaisesRegex(pipeline.ReleaseError, 'missing-tool'):
+                pipeline.command(['missing-tool'])
+
+    def test_materialize_accepts_git_crlf_but_rejects_content_changes(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, prepared = root / 'source', root / 'prepared'
+            source.mkdir()
+            prepared.mkdir()
+            text = b'version = 4\n[[package]]\nname = "minigraf"\n'
+            plan = dict(prepared_sha='c' * 40, lock_digest=hashlib.sha256(text).hexdigest())
+            (prepared / 'plan.json').write_text(json.dumps(plan))
+            def spawn(args, **kwargs):
+                return subprocess.CompletedProcess(args, 0, 'c' * 40)
+            with patch('subprocess.run', side_effect=spawn):
+                (source / 'Cargo.lock').write_bytes(text.replace(b'\n', b'\r\n'))
+                pipeline.materialize(source, prepared)
+                for changed in [text.replace(b'minigraf', b'other'), text + b'\n', text.replace(b'\n', b'\r')]:
+                    (source / 'Cargo.lock').write_bytes(changed)
+                    with self.assertRaisesRegex(pipeline.ReleaseError, 'Cargo.lock'):
+                        pipeline.materialize(source, prepared)
+
+
+class MacCommands(unittest.TestCase):
+    def test_bindgen_separator_reaches_cargo_unchanged(self):
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            (source / 'Cargo.lock').write_bytes(b'lock\n')
+            cargo = ['run', '--release', '--bin', 'uniffi-bindgen', '--', 'generate',
+                     '--library', 'target/release/libminigraf_ffi.dylib', '--language', 'swift', '--out-dir', 'build/swift']
+            with patch.object(sys, 'argv', ['swift_release.py', '--source', str(source), 'build', '--cargo-args', *cargo]), \
+                    patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, '')) as spawn:
+                pipeline.main()
+            self.assertEqual(spawn.call_args.args[0], ['cargo', 'run', '--locked', *cargo[1:]])
+
+    def test_universal_library_workflow_passes_file_before_arch_list(self):
+        import sys
+        workflow = Path(__file__).with_name('workflows') / 'package.yml'
+        step = workflow.read_text().split('      - name: Create universal simulator library\n')[1].split('      - name:')[0]
+        script = '\n'.join(line[10:] for line in step.split('        run: |\n')[1].splitlines())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lipo = root / 'lipo'
+            lipo.write_text('#!' + sys.executable + '\n' + """import pathlib, sys
+args = sys.argv[1:]
+if args[0] == '-create':
+    pathlib.Path(args[args.index('-output') + 1]).write_text('arm64 x86_64')
+else:
+    assert len(args) == 4 and args[1:] == ['-verify_arch', 'arm64', 'x86_64'], args
+    assert pathlib.Path(args[0]).read_text() == 'arm64 x86_64'
+""")
+            lipo.chmod(0o755)
+            result = subprocess.run(['bash', '-e', '-c', script], cwd=root,
+                                    env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']),
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class CheckoutEol(unittest.TestCase):
+    def test_workflow_checkout_ignores_runner_git_eol_settings(self):
+        import os
+        repo = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'gitconfig'
+            config.write_text('[core]\n    autocrlf = true\n    eol = crlf\n')
+            for name in ['ci', 'package', 'release', 'verify-published']:
+                text = (repo / f'.github/workflows/{name}.yml').read_text()
+                match = re.search(r'^env:\n((?:  .*\n|\n)*)', text, re.MULTILINE)
+                settings = dict(line.strip().split(': ', 1) for line in match[1].splitlines()
+                                if line.strip().startswith('GIT_CONFIG_')) if match else {}
+                env = dict(os.environ, GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM='1',
+                           **{key: value.strip("'\"") for key, value in settings.items()})
+                for file in ['Cargo.lock', 'README.md', 'consumer-test/run.sh']:
+                    with self.subTest(workflow=name, file=file):
+                        blob = subprocess.check_output(['git', 'cat-file', 'blob', 'HEAD:' + file], cwd=repo)
+                        checkout = subprocess.check_output(['git', 'cat-file', '--filters', 'HEAD:' + file], cwd=repo, env=env)
+                        self.assertEqual(checkout, blob)

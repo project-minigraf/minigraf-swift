@@ -23,6 +23,13 @@ permissions:
   contents: read
   actions: read
 
+env:
+  GIT_CONFIG_COUNT: '2'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+  GIT_CONFIG_KEY_1: core.eol
+  GIT_CONFIG_VALUE_1: lf
+
 jobs:
   xcframework:
     name: Build xcframework
@@ -72,7 +79,7 @@ jobs:
             target/aarch64-apple-ios-sim/release/libminigraf_ffi.a \
             target/x86_64-apple-ios/release/libminigraf_ffi.a \
             -output libminigraf_ffi_sim_universal.a
-          lipo -verify_arch arm64 x86_64 libminigraf_ffi_sim_universal.a
+          lipo libminigraf_ffi_sim_universal.a -verify_arch arm64 x86_64
       - name: Generate Swift bindings
         run: >-
           python W/.github/swift_release.py build --cargo-args run --bin uniffi-bindgen -- generate
