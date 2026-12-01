@@ -13,31 +13,47 @@ permissions:
   contents: write
 
 jobs:
+  guard:
+    name: Validate release entry point
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.guard.outputs.tag }}
+      semver: ${{ steps.guard.outputs.semver }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/pre_move_guard.py
+
   prepare:
+    needs: guard
     name: Pin version, commit, tag
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.ver.outputs.tag }}
-      semver: ${{ steps.ver.outputs.semver }}
+      tag: ${{ needs.guard.outputs.tag }}
+      semver: ${{ needs.guard.outputs.semver }}
       sha: ${{ steps.commit.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           token: ${{ secrets.MINIGRAF_RELEASE_TOKEN }}
 
-      - id: ver
-        env:
-          V: ${{ github.event.client_payload.version || github.event.inputs.version }}
-        run: |
-          [[ "$V" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version '$V' is not v<semver>"; exit 1; }
-          echo "tag=$V" >> "$GITHUB_OUTPUT"
-          echo "semver=${V#v}" >> "$GITHUB_OUTPUT"
-
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Wait for minigraf ${{ steps.ver.outputs.semver }} on crates.io
+      - name: Wait for minigraf ${{ needs.guard.outputs.semver }} on crates.io
+        env:
+          RELEASE_SEMVER: ${{ needs.guard.outputs.semver }}
         run: |
-          SEMVER="${{ steps.ver.outputs.semver }}"
+          SEMVER="${RELEASE_SEMVER}"
           echo "Waiting for minigraf@$SEMVER on crates.io..."
           for i in $(seq 1 20); do
             STATUS=$(curl -s "https://crates.io/api/v1/crates/minigraf/$SEMVER" \
@@ -53,33 +69,41 @@ jobs:
           echo "ERROR: minigraf@$SEMVER not found on crates.io after 5 minutes" >&2
           exit 1
       - name: Pin minigraf version in Cargo.toml
+        env:
+          RELEASE_SEMVER: ${{ needs.guard.outputs.semver }}
         run: |
-          sed -i 's/^minigraf = "=[^"]*"/minigraf = "=${{ steps.ver.outputs.semver }}"/' Cargo.toml
+          sed -i 's/^minigraf = "=[^"]*"/minigraf = "='"${RELEASE_SEMVER}"'"/' Cargo.toml
 
       - name: Update Cargo.lock
-        run: cargo update --precise "${{ steps.ver.outputs.semver }}" minigraf
+        env:
+          RELEASE_SEMVER: ${{ needs.guard.outputs.semver }}
+        run: cargo update --precise "${RELEASE_SEMVER}" minigraf
 
       - name: Stamp the version in the README install snippet
+        env:
+          RELEASE_SEMVER: ${{ needs.guard.outputs.semver }}
         run: |
-          sed -i 's|\(\.package(url: "https://github.com/project-minigraf/minigraf-swift", from: "\)[^"]*"|\1${{ steps.ver.outputs.semver }}"|' README.md
-          [ "$(grep -c 'minigraf-swift", from: "${{ steps.ver.outputs.semver }}")' README.md)" -eq 1 ] \
+          sed -i 's|\(\.package(url: "https://github.com/project-minigraf/minigraf-swift", from: "\)[^"]*"|\1'"${RELEASE_SEMVER}"'"|' README.md
+          [ "$(grep -c 'minigraf-swift", from: "'"${RELEASE_SEMVER}"'")' README.md)" -eq 1 ] \
             || { echo "::error::the README install snippet was not stamped"; exit 1; }
 
       # Push the pin commit to a throwaway branch only. The tag and main are
       # updated by the tag job, after the test job has passed on this commit.
       - name: Commit and push release branch
         id: commit
+        env:
+          RELEASE_TAG: ${{ needs.guard.outputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml Cargo.lock README.md
           if ! git diff --cached --quiet; then
-            git commit -m "chore: release ${{ steps.ver.outputs.tag }}"
+            git commit -m "chore: release ${RELEASE_TAG}"
           else
             echo "Cargo.toml already pinned, skipping commit"
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          git push --force origin "HEAD:refs/heads/release/${{ steps.ver.outputs.tag }}"
+          git push --force origin "HEAD:refs/heads/release/${RELEASE_TAG}"
 
   # Run this binding's test suite against the exact pinned core version before
   # anything becomes visible: no tag, no main update, no publish until it passes.
@@ -112,6 +136,7 @@ jobs:
 
       - name: Push source tag, fast-forward main, delete release branch
         env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           TAG: source-${{ needs.prepare.outputs.tag }}
           SHA: ${{ needs.prepare.outputs.sha }}
         run: |
@@ -128,8 +153,8 @@ jobs:
           # Atomic: main and the tag move together or not at all. Rejected if
           # main moved during the release; re-run to re-pin on the new main.
           git push --atomic origin "${REFS[@]}"
-          git push origin --delete "release/${{ needs.prepare.outputs.tag }}" \
-            || echo "::warning::Could not delete branch release/${{ needs.prepare.outputs.tag }}"
+          git push origin --delete "release/${RELEASE_TAG}" \
+            || echo "::warning::Could not delete branch release/${RELEASE_TAG}"
 
   publish:
     name: Publish the tested xcframework
