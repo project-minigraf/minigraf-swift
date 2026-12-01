@@ -228,7 +228,7 @@ def npm_decision(tag, channels):
 
 def github_decision(tag, releases):
     release = version(tag)
-    highest = 0
+    highest = (0, 0, 0)
     for item in releases:
         if item['draft']:
             continue
@@ -237,8 +237,8 @@ def github_decision(tag, releases):
         except ReleaseError:
             continue
         if key[3]:
-            highest = max(highest, key[0])
-    latest = not release['prerelease'] and release['major'] >= highest
+            highest = max(highest, key[:3])
+    latest = not release['prerelease'] and semver_key(tag)[:3] >= highest
     return dict(prerelease=release['prerelease'], make_latest='true' if latest else 'false')
 
 

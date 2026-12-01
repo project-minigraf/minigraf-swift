@@ -340,8 +340,9 @@ on `swift-releases`, containing `Package.swift` with the exact zip URL and
 SHA256, the generated Swift sources, and that source line's wrappers. The
 workflow preserves publication-branch ancestry and never force-pushes it.
 Prerelease READMEs use `exact: "3.0.0-alpha"`; stable releases restore `from:`.
-GitHub prereleases are classified explicitly, and stable maintenance releases
-below the highest released stable major are not marked Latest.
+GitHub prereleases are classified explicitly. Stable releases below the highest
+released stable version are not marked Latest, including retries of older patches.
+A retry of the highest stable version remains Latest.
 
 To recover, rerun the default workflow with the same full tag, for example:
 

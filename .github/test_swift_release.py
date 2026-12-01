@@ -683,6 +683,26 @@ class SwiftPublication(unittest.TestCase):
         self.assertEqual((method, body['tag_name'], body['prerelease'], body['make_latest']),
                          ('POST', 'v3.0.0-alpha', True, 'false'))
 
+    def test_same_major_retry_repairs_classification_without_moving_latest_back(self):
+        for tag, expected in [('v2.0.13', 'false'), ('v2.0.14', 'true')]:
+            with self.subTest(tag=tag):
+                history = [dict(tag_name='v2.0.14', draft=False, prerelease=False)]
+                plan, http, run, responses = self.fixture(tag=tag, published=b'zip bytes', history=history)
+                pipeline.publish_swift_tree(plan, self.source, self.dist)
+                responses['/repos/owner/repo/releases/tags/' + tag]['prerelease'] = True
+                latest = 'v2.0.14'
+                def response(request, **kwargs):
+                    nonlocal latest
+                    if request.get_method() == 'PATCH' and json.loads(request.data)['make_latest'] == 'true':
+                        latest = tag
+                    return http(request, **kwargs)
+                with tempfile.TemporaryDirectory() as tmp, patch('urllib.request.urlopen', side_effect=response), patch('subprocess.run', side_effect=run):
+                    self.assertEqual(pipeline.publish_release(plan, Path(tmp), self.source), [])
+                self.assertEqual(self.writes, [('PATCH', '/repos/owner/repo/releases/17',
+                                              {'prerelease': False, 'make_latest': expected})])
+                self.assertEqual(latest, 'v2.0.14')
+                self.assertEqual(self.uploads, [])
+
     def test_existing_maintenance_release_is_not_latest_after_stable_three(self):
         plan, http, run, _ = self.fixture(published=b'zip bytes', tag='v2.0.13',
             history=[dict(tag_name='v3.0.0', prerelease=False, draft=False)])

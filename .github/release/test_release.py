@@ -259,6 +259,19 @@ process.stdout.write(JSON.stringify(JSON.parse(process.argv[2]).map(tag => semve
         wrong_stable = [{'tag_name': 'v3.0.0', 'draft': False, 'prerelease': True}]
         self.assertEqual(policy.github_decision('v2.0.13', wrong_stable), {'prerelease': False, 'make_latest': 'false'})
 
+    def test_github_same_major_retry_cannot_replace_a_newer_stable(self):
+        for newer in ['v2.0.14', 'v2.1.0', 'v2.0.100']:
+            with self.subTest(newer=newer):
+                history = [dict(tag_name=newer, draft=False, prerelease=False),
+                           dict(tag_name='v2.0.13', draft=False, prerelease=True)]
+                self.assertEqual(policy.github_decision('v2.0.13', history),
+                                 {'prerelease': False, 'make_latest': 'false'})
+                self.assertEqual(policy.github_decision(newer, history),
+                                 {'prerelease': False, 'make_latest': 'true'})
+                history[0]['draft'] = True
+                self.assertEqual(policy.github_decision('v2.0.13', history),
+                                 {'prerelease': False, 'make_latest': 'true'})
+
     def test_github_ignores_non_version_tags_but_keeps_historical_and_newer_versions(self):
         releases = [{'tag_name': tag, 'draft': False, 'prerelease': False}
                     for tag in ['latest', 'nightly', 'source-v2.0.12', 'swift-v2.0.1', 'swift-1.2.1',
