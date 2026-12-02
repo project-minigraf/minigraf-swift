@@ -1,7 +1,7 @@
 # minigraf-swift
 
-Swift/iOS binding for [Minigraf](https://github.com/project-minigraf/minigraf) — zero-config,
-single-file, embedded bi-temporal graph database with Datalog queries.
+Use [Minigraf](https://github.com/project-minigraf/minigraf) from Swift.
+Store data in an embedded, single-file graph database and query it with bi-temporal Datalog.
 
 ## Installation
 
@@ -19,7 +19,8 @@ dependencies: [
 
 > Each semver tag `v<version>` points to a commit on the `swift-releases` branch. That commit
 > holds the `Package.swift` with the release's xcframework URL and checksum, plus the generated
-> Swift sources. The matching source commit on `main` is tagged `source-v<version>`.
+> Swift sources. After the branch move, `source-v<version>` marks the matching
+> commit on `main` for 3.x or `v2.x` for 2.x.
 > Releases up to v2.0.0 were tagged differently; see [Older releases](#older-releases) below.
 > The `v2.0.1` tag was moved to its `swift-releases` commit after the fact, so it resolves normally
 > but has no `source-v2.0.1` tag.
