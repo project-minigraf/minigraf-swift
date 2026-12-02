@@ -29,8 +29,8 @@ pub enum MiniGrafError {
     Parse { msg: String },
     #[error("unknown error: {msg}")]
     Other { msg: String },
-    /// A call the API refuses: a bad argument, a closed object, a bind
-    /// mistake. The message starts with its `API-` code.
+    /// An API call rejected because of a bad argument, a closed object or an
+    /// invalid query binding. The message starts with its `API-` code.
     #[error("API error: {msg}")]
     Api { msg: String },
 }
@@ -198,9 +198,8 @@ pub struct OpenOptions {
     /// limit, the default.
     #[uniffi(default)]
     pub query_memory_limit: Option<i64>,
-    /// The query keywords query text may use to override these settings.
-    /// Absent: `overridable_defaults()`. A list replaces the defaults; an
-    /// empty one refuses every override keyword (API-025).
+    /// Keywords that query text may use to override settings. If omitted, use `overridable_defaults()`.
+    /// A list replaces the defaults. An empty list rejects every override (API-025).
     #[uniffi(default)]
     pub allow_overrides: Option<Vec<Overridable>>,
     /// Facts one transaction stages before a file database writes them in
@@ -592,7 +591,7 @@ impl MiniGrafDb {
 
     /// Register `predicate` under `name`, called in Datalog as
     /// `[(name ?v)]`. A predicate that throws stops the query with QRY-014.
-    /// Queries already open keep the functions they opened with.
+    /// Open queries keep the functions that were registered when they opened.
     pub fn register_predicate(
         &self,
         name: String,
@@ -727,8 +726,8 @@ impl MiniGrafPreparedQuery {
 
     /// A new prepared query that may derive at most `n` facts; this one is
     /// unchanged. An allowed `:max-derived-facts` or `:max-results` in the
-    /// query still overrides it. `i64::MAX` means no limit; negative is
-    /// API-017. Not gated by `OpenOptions.allow_overrides`.
+    /// query still overrides it. `i64::MAX` means no limit. Negative values return
+    /// API-017. `OpenOptions.allow_overrides` does not restrict this method.
     pub fn with_max_derived_facts(
         &self,
         n: i64,
@@ -1148,14 +1147,14 @@ impl MiniGrafWriteTransaction {
         Ok(query_result_to_json(tx.execute(&datalog)?))
     }
 
-    /// Discover incoming scalar references in the current write view (v3).
-    /// Earlier statements are visible; this lookup stages nothing. Only stored
-    /// top-level Ref values count, excluding Keywords, Strings, set members and
+    /// Look up incoming scalar references visible to this write transaction (v3).
+    /// The lookup sees earlier writes in this transaction without making any writes.
+    /// Only stored top-level Ref values count, excluding Keywords, Strings, set members and
     /// derived facts. Valid time is ignored, including future and expired
     /// assertions; the newest assertion or retraction decides whether a link lives.
     ///
-    /// `max_links` bounds distinct pairs; `max_records` bounds fact versions
-    /// examined across all layers, including superseded versions, retractions
+    /// `max_links` limits distinct pairs. `max_records` counts every fact version
+    /// inspected across all layers, including superseded versions, retractions
     /// and lookahead. Zero is a real limit. Exhaustion contains no partial list:
     /// require `Complete` before deleting, or retry with larger budgets.
     ///
@@ -2356,7 +2355,7 @@ mod tests {
     #[test]
     fn prepared_setters_derive_new_queries() {
         let dir = temp_dir("setters");
-        // The setters are not gated: every override keyword is refused here.
+        // The setters work even when all overrides in query text are disabled.
         let db = reach_db(&dir, "setters", with_overrides(Some(vec![])));
         let none = HashMap::new;
         let pq = db.prepare(REACH.into()).expect("prepare");
@@ -2369,7 +2368,7 @@ mod tests {
             assert_eq!(code_of(derived.execute(none())), "INT-020");
             assert_eq!(code_of(derived.query(none())), "INT-020");
         }
-        // Deriving did not disturb a cursor open on the receiver.
+        // Changing the limit on the new prepared query leaves the original cursor unchanged.
         while let Some(batch) = cursor.next_batch(3).expect("batch") {
             cursor_rows += serde_json::from_str::<Vec<serde_json::Value>>(&batch)
                 .expect("rows")
@@ -2564,8 +2563,8 @@ mod tests {
             tx.rollback().expect("rollback does nothing");
         }
 
-        // A commit that fails finishes the transaction: a valid-time window
-        // still ahead when staged has ended at the commit time (API-019).
+        // The valid-time window ends between staging and commit.
+        // Commit returns API-019 and closes the transaction.
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time")
