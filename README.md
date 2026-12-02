@@ -72,11 +72,14 @@ cargo run --bin uniffi-bindgen -- generate \
 
 ## Cascade release
 
-This repo receives a `core-release` repository_dispatch from the minigraf monorepo
-cascade whenever a new version of the `minigraf` core crate is published. The release
-workflow pins the new version, builds the xcframework for iOS device and simulator,
-zips it, updates `Package.swift` on the `swift-releases` branch, tags that commit with the
-semver tag SPM resolves, and creates a GitHub Release with the xcframework.
+When core publishes a 2.x release, its cascade sends the full tag to this
+repository in a `core-release` event. The default workflow on `main` uses
+`v2.x` as the source for that tag and builds with the exact core crate version.
+It builds and zips the iOS device and simulator xcframework, updates
+`Package.swift` on `swift-releases`, and tags the package commit for SwiftPM.
+The GitHub Release carries the zip. See the [release guide on
+`main`](https://github.com/project-minigraf/minigraf-swift/blob/main/README.md#cascade-release)
+for rehearsal and recovery details.
 
 ## License
 
