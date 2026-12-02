@@ -471,7 +471,7 @@ do {
     try writer.finish()
     check(FileManager.default.fileExists(atPath: out), "log writer takes the new options")
 
-    // The setters are not gated: every override keyword is refused here.
+    // These setters still work when query-text overrides are disabled.
     let db = try reachDb("setters", OpenOptions(allowOverrides: []))
     let setters: [(String, (MiniGrafPreparedQuery, Int64) throws -> MiniGrafPreparedQuery, Int64, String)] = [
         (reach, { try $0.withMaxDerivedFacts(n: $1) }, 1, "[INT-020]"),
