@@ -1,11 +1,18 @@
 # minigraf-swift
 
-Swift/iOS binding for [Minigraf](https://github.com/project-minigraf/minigraf) — zero-config,
-single-file, embedded bi-temporal graph database with Datalog queries.
+Use [Minigraf](https://github.com/project-minigraf/minigraf) from Swift.
+Store data in an embedded, single-file graph database and query it with bi-temporal Datalog.
 
 ## Installation
 
 ### Swift Package Manager
+
+This guide uses the 3.x API. To install the current stable 2.x release, use the
+[2.x guide](https://github.com/project-minigraf/minigraf-swift/blob/v2.x/README.md).
+
+Install the 3.x version below only once its exact tag appears on the
+[releases page](https://github.com/project-minigraf/minigraf-swift/releases).
+In Xcode, select the exact version rather than a version range.
 
 In Xcode: File → Add Package Dependencies → enter this repo URL.
 
@@ -13,13 +20,14 @@ Or add to `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/project-minigraf/minigraf-swift", from: "2.0.8")
+    .package(url: "https://github.com/project-minigraf/minigraf-swift", exact: "3.0.0-alpha")
 ]
 ```
 
 > Each semver tag `v<version>` points to a commit on the `swift-releases` branch. That commit
 > holds the `Package.swift` with the release's xcframework URL and checksum, plus the generated
-> Swift sources. The matching source commit on `main` is tagged `source-v<version>`.
+> Swift sources. After the branch move, `source-v<version>` marks the matching
+> commit on `main` for 3.x or `v2.x` for 2.x.
 > Releases up to v2.0.0 were tagged differently; see [Older releases](#older-releases) below.
 > The `v2.0.1` tag was moved to its `swift-releases` commit after the fact, so it resolves normally
 > but has no `source-v2.0.1` tag.
