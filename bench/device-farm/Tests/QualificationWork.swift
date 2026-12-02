@@ -1,6 +1,7 @@
 import Foundation
 
-// Used only by testQualificationSlowdown. Keep the #839 invoke path intact.
+// Only testQualificationSlowdown uses this helper. Keep the #839 test running
+// its original operation once.
 // Both independent fixtures and both retained results outlive the timed region.
 enum QualificationWork {
     static func invoke<S, T>(setup: () throws -> S, action: (S) throws -> T,
