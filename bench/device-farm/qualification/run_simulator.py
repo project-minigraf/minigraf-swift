@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""#858 simulator selection and fresh-process collection; artifacts only."""
+"""Select a simulator, run each #858 test in a fresh process and save artifacts only."""
 import argparse
 from datetime import datetime, timezone
 import json
@@ -98,8 +98,8 @@ def run(args):
                    '-parallel-testing-enabled', 'NO', '-maximum-concurrent-test-simulator-destinations', '1',
                    '-only-testing:BenchmarkTests/BenchmarkTests/' + method,
                    'CODE_SIGNING_ALLOWED=NO']
-        # Write an invalid receipt before starting external work. If the job is
-        # cancelled, partial logs still have a slot, attempt and explicit reason.
+        # Record the attempt as incomplete before starting the test. If the job
+        # stops, partial logs still have a slot, attempt number and reason.
         pending_reason = 'no valid stream: attempt started; final result not recorded (interrupted if retained)'
         pending = parse_run('', build, set_name=name, run_index=index, attempt=attempt,
                             platform='simulator', exit_code=1, prefixed_only=True)
