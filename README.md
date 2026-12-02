@@ -325,32 +325,30 @@ cargo run --bin uniffi-bindgen -- generate \
 
 ## Cascade release
 
-The default branch's `release.yml` receives `core-release` with the full core tag
-in `client_payload.version`. After the #937 branch move, 3.x builds and updates
-`main`; 2.x builds and updates `v2.x`. A missing source branch fails without a
-fallback. Production manual recovery must use the default branch's workflow.
-The current 2.x default branch needs its pre-move guard until #937; keep
-`swift-releases` and its history through the move.
+The default branch's `release.yml` reads the full core tag from
+`client_payload.version` on a `core-release` event. Since the branch move
+in core #937, it builds and updates `main` for 3.x and `v2.x` for 2.x. A missing source branch stops the run; there
+is no fallback. Run production retries from the default branch. Keep
+`swift-releases` and its history.
 
-The workflow converts the core dependency to the exact crates.io version,
-preserves its feature settings, and verifies the lockfile and resolved feature
-graph before locked builds. The workflow commit supplies release control code;
-the selected source commit supplies its Rust tests, Swift wrappers, README and
-consumer contract. Both source lines package iOS device and universal simulator
-libraries and run the iOS consumer. Source with the 3.x API also requires the
-macOS Swift bindings test. Universal slices are checked for presence; the
-consumer executes on the runner's selected simulator.
+The workflow uses the exact crates.io version of the core dependency, keeps the
+enabled features, and checks the lockfile and resolved features before building
+with that lockfile. The workflow commit supplies the release scripts. The selected
+source commit supplies the Rust tests, Swift wrappers, README and consumer tests.
+Both lines package libraries for iOS devices and a universal simulator library,
+then run the iOS consumer. Builds with the 3.x API also run the macOS Swift
+bindings test. The workflow checks that the universal simulator library contains arm64
+and x86_64. The consumer runs on the simulator the runner selects.
 
-Tags such as `v3.0.0-alpha`, `v3.0.0-beta2` and `v3.0.0-rc1` retain their suffix
-in the xcframework filename and URL. `source-<tag>` identifies the tested,
-prepared source commit. The SemVer tag identifies a separate generated commit
-on `swift-releases`, containing `Package.swift` with the exact zip URL and
-SHA256, the generated Swift sources, and that source line's wrappers. The
-workflow preserves publication-branch ancestry and never force-pushes it.
-Prerelease READMEs use `exact: "3.0.0-alpha"`; stable releases restore `from:`.
-GitHub prereleases are classified explicitly. Stable releases below the highest
-released stable version are not marked Latest, including retries of older patches.
-A retry of the highest stable version remains Latest.
+Tags such as `v3.0.0-alpha`, `v3.0.0-beta2` and `v3.0.0-rc1` keep their suffix
+in the xcframework filename and URL. `source-<tag>` points to the source commit
+prepared and tested for that release. The SemVer tag points to a separate commit
+on `swift-releases`. That commit contains `Package.swift` with the exact zip URL
+and SHA-256, the generated Swift sources, and that branch's wrappers.
+The workflow keeps `swift-releases` history and never force-pushes the branch.
+Prerelease READMEs use `exact: "3.0.0-alpha"`; stable releases use `from:`.
+The workflow marks prereleases on GitHub. It never marks an older stable
+retry Latest; the highest released stable version stays Latest.
 
 To recover, rerun the default workflow with the same full tag, for example:
 
@@ -358,35 +356,41 @@ To recover, rerun the default workflow with the same full tag, for example:
 gh workflow run release.yml --ref main -f version=v3.0.0-alpha
 ```
 
-Do not delete or move either tag. Recovery uses the source tag's tested identity,
-even if the source branch has advanced. Original artifacts, source bundle,
-generated package, provenance and consumer evidence are retained as an immutable
-Actions artifact for **90 days**, subject to repository retention settings. The
-source tag records the original run, artifact ID and digest. Missing or expired
-evidence, mismatched source/package contents, or conflicting public asset bytes
-cause a recovery conflict before further publication. A tagged package whose zip
-was never uploaded can upload only its original matching zip. Existing matching
-assets are left in place; release classification is repaired even on a no-upload
-retry. Every successful retry ends with the exact-version SwiftPM consumer test.
-Production publication or recovery failures retain `release-broken` reporting.
+Do not delete or move either tag. A retry uses the commit named by the original
+source tag even if the branch has advanced. That tag records the original Actions run ID, artifact ID and digest. The immutable Actions artifact
+holds the original zip and other release artifacts, source bundle, generated
+package, provenance and consumer results for **90 days**, subject to repository
+retention settings. Recovery stops before any further publication
+if those files are missing or expired, the source and generated package do not
+match the saved evidence, or the public asset bytes do not match.
 
-Runs for one tag are serialized. All versions additionally share the
-`swift-releases` publication lock, covering branch/tag updates and GitHub release
-classification. Running jobs are not canceled; GitHub may replace an older
-pending job, which must be dispatched again if still needed.
+If the tagged package's zip was never uploaded, the workflow can upload only
+the original matching zip. It leaves matching public assets in
+place and restores the correct prerelease and Latest settings even if it
+does not have to upload anything. Every successful retry installs and tests
+the exact version with SwiftPM. Production publication and recovery failures
+still use `release-broken` reporting.
 
-A manual rehearsal uses the same preparation, package and consumer path without
-public writes. Before the move, use `rehearsal=true`, `version=v3.0.0-alpha`,
-`source_alias=v3` and `candidate=<exact 40-character core SHA>`; for the maintenance
-line use `version=v2.0.12`, `source_alias=main` and no candidate. Only explicit
-manual rehearsals accept aliases or a candidate. The candidate's actual crate
-version is recorded separately from the artifact label. Prepared commits travel
-in Git bundles, so no temporary remote refs need cleanup. The summary records
-the workflow/source/prepared commits, routing, dependency provenance, artifact
-and generated-source digests, and consumer results. Rehearsal never changes
-source branches, `swift-releases`, tags, releases, assets, registries or issues.
-The coordinated two-line rehearsal and post-move routing check are required
-before production publication.
+Only one job for the same tag can run at a time. All versions share a lock
+while updating the `swift-releases` branch, tags and release classification.
+GitHub does not cancel the running job but can replace an older pending one.
+Dispatch the replaced job again if it is still needed.
+
+Set `rehearsal=true` for a manual rehearsal. For 3.x use `version=v3.0.0-alpha`
+and `candidate=<exact 40-character core SHA>`. For 2.x use `version=v2.0.12`
+with no candidate. Omit `source_alias`; earlier rehearsals used
+`source_alias=v3` and `source_alias=main`, respectively. Only explicit manual
+rehearsals accept aliases or a candidate. The workflow reports the candidate's
+actual crate version separately from the label used on its artifacts.
+
+Rehearsals use the same preparation, packaging and consumer tests. The
+prepared commit is saved in a Git bundle instead of a temporary remote ref.
+The summary lists the workflow, source and prepared commits, selected branch,
+dependency source, artifact and generated-source checksums, and test results.
+Rehearsal never changes source branches, `swift-releases`, tags, releases,
+assets, registries or issues. Before production publication, confirm that both
+release lines passed rehearsal and the post-move workflow routed each to the
+intended branch.
 
 ## License
 
