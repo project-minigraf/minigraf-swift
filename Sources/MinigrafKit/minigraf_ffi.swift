@@ -414,7 +414,85 @@ fileprivate final class UniffiHandleMap<T>: @unchecked Sendable {
 
 
 // Public interface members begin here.
+// Magic number for the Rust proxy to call using the same mechanism as every other method,
+// to free the callback once it's dropped by Rust.
+private let IDX_CALLBACK_FREE: Int32 = 0
+// Callback return codes
+private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
+private let UNIFFI_CALLBACK_ERROR: Int32 = 1
+private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
 
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterInt32: FfiConverterPrimitive {
+    typealias FfiType = Int32
+    typealias SwiftType = Int32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int32, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
+    typealias FfiType = Int64
+    typealias SwiftType = Int64
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int64 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int64, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDouble: FfiConverterPrimitive {
+    typealias FfiType = Double
+    typealias SwiftType = Double
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Double {
+        return try lift(readDouble(&buf))
+    }
+
+    public static func write(_ value: Double, into buf: inout [UInt8]) {
+        writeDouble(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterBool : FfiConverter {
+    typealias FfiType = Int8
+    typealias SwiftType = Bool
+
+    public static func lift(_ value: Int8) throws -> Bool {
+        return value != 0
+    }
+
+    public static func lower(_ value: Bool) -> Int8 {
+        return value ? 1 : 0
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Bool {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Bool, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -460,11 +538,677 @@ fileprivate struct FfiConverterString: FfiConverter {
 
 
 
+/**
+ * The running state of one aggregate. One query uses it, on one thread at
+ * a time.
+ */
+public protocol MiniGrafAccumulator: AnyObject, Sendable {
+    
+    func step(value: MiniGrafValue) throws 
+    
+    /**
+     * `count`: values stepped so far.
+     */
+    func finish(count: Int64) throws  -> MiniGrafValue
+    
+}
+/**
+ * The running state of one aggregate. One query uses it, on one thread at
+ * a time.
+ */
+open class MiniGrafAccumulatorImpl: MiniGrafAccumulator, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_minigraf_ffi_fn_clone_minigrafaccumulator(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_minigraf_ffi_fn_free_minigrafaccumulator(handle, $0) }
+    }
+
+    
+
+    
+open func step(value: MiniGrafValue)throws   {try rustCallWithError(FfiConverterTypeMiniGrafUdfError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafaccumulator_step(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeMiniGrafValue_lower(value),$0
+    )
+}
+}
+    
+    /**
+     * `count`: values stepped so far.
+     */
+open func finish(count: Int64)throws  -> MiniGrafValue  {
+    return try  FfiConverterTypeMiniGrafValue_lift(try rustCallWithError(FfiConverterTypeMiniGrafUdfError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafaccumulator_finish(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(count),$0
+    )
+})
+}
+    
+
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceMiniGrafAccumulator {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceMiniGrafAccumulator = UniffiVTableCallbackInterfaceMiniGrafAccumulator(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeMiniGrafAccumulator.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface MiniGrafAccumulator: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeMiniGrafAccumulator.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface MiniGrafAccumulator: handle missing in uniffiClone")
+            }
+        },
+        step: { (
+            uniffiHandle: UInt64,
+            value: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeMiniGrafAccumulator.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.step(
+                     value: try FfiConverterTypeMiniGrafValue_lift(value)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeMiniGrafUdfError_lower
+            )
+        },
+        finish: { (
+            uniffiHandle: UInt64,
+            count: Int64,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> MiniGrafValue in
+                guard let uniffiObj = try? FfiConverterTypeMiniGrafAccumulator.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.finish(
+                     count: try FfiConverterInt64.lift(count)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterTypeMiniGrafValue_lower($0) }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeMiniGrafUdfError_lower
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceMiniGrafAccumulator> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceMiniGrafAccumulator>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitMiniGrafAccumulator() {
+    uniffi_minigraf_ffi_fn_init_callback_vtable_minigrafaccumulator(UniffiCallbackInterfaceMiniGrafAccumulator.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMiniGrafAccumulator: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<MiniGrafAccumulator>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = MiniGrafAccumulator
+
+    public static func lift(_ handle: UInt64) throws -> MiniGrafAccumulator {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return MiniGrafAccumulatorImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: MiniGrafAccumulator) -> UInt64 {
+         if let rustImpl = value as? MiniGrafAccumulatorImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MiniGrafAccumulator {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: MiniGrafAccumulator, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafAccumulator_lift(_ handle: UInt64) throws -> MiniGrafAccumulator {
+    return try FfiConverterTypeMiniGrafAccumulator.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafAccumulator_lower(_ value: MiniGrafAccumulator) -> UInt64 {
+    return FfiConverterTypeMiniGrafAccumulator.lower(value)
+}
+
+
+
+
+
+
+/**
+ * A user aggregate: a factory of accumulators.
+ */
+public protocol MiniGrafAggregate: AnyObject, Sendable {
+    
+    /**
+     * A new, empty accumulator: one per group, or per window partition.
+     */
+    func accumulator() throws  -> MiniGrafAccumulator
+    
+}
+/**
+ * A user aggregate: a factory of accumulators.
+ */
+open class MiniGrafAggregateImpl: MiniGrafAggregate, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_minigraf_ffi_fn_clone_minigrafaggregate(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_minigraf_ffi_fn_free_minigrafaggregate(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * A new, empty accumulator: one per group, or per window partition.
+     */
+open func accumulator()throws  -> MiniGrafAccumulator  {
+    return try  FfiConverterTypeMiniGrafAccumulator_lift(try rustCallWithError(FfiConverterTypeMiniGrafUdfError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafaggregate_accumulator(
+            self.uniffiCloneHandle(),$0
+    )
+})
+}
+    
+
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceMiniGrafAggregate {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceMiniGrafAggregate = UniffiVTableCallbackInterfaceMiniGrafAggregate(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeMiniGrafAggregate.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface MiniGrafAggregate: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeMiniGrafAggregate.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface MiniGrafAggregate: handle missing in uniffiClone")
+            }
+        },
+        accumulator: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutablePointer<UInt64>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> MiniGrafAccumulator in
+                guard let uniffiObj = try? FfiConverterTypeMiniGrafAggregate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.accumulator(
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterTypeMiniGrafAccumulator_lower($0) }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeMiniGrafUdfError_lower
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceMiniGrafAggregate> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceMiniGrafAggregate>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitMiniGrafAggregate() {
+    uniffi_minigraf_ffi_fn_init_callback_vtable_minigrafaggregate(UniffiCallbackInterfaceMiniGrafAggregate.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMiniGrafAggregate: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<MiniGrafAggregate>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = MiniGrafAggregate
+
+    public static func lift(_ handle: UInt64) throws -> MiniGrafAggregate {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return MiniGrafAggregateImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: MiniGrafAggregate) -> UInt64 {
+         if let rustImpl = value as? MiniGrafAggregateImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MiniGrafAggregate {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: MiniGrafAggregate, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafAggregate_lift(_ handle: UInt64) throws -> MiniGrafAggregate {
+    return try FfiConverterTypeMiniGrafAggregate.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafAggregate_lower(_ value: MiniGrafAggregate) -> UInt64 {
+    return FfiConverterTypeMiniGrafAggregate.lower(value)
+}
+
+
+
+
+
+
+/**
+ * The rows of one query answer, in batches.
+ */
+public protocol MiniGrafCursorProtocol: AnyObject, Sendable {
+    
+    /**
+     * Release the cursor. Later `next_batch` calls return `None`.
+     */
+    func close() 
+    
+    /**
+     * The next batch of at most `max_rows` rows (0 counts as 1), as a JSON
+     * array of rows encoded like `execute()`'s `results`; `None` at the end
+     * or after `close()`. A batch is never empty.
+     */
+    func nextBatch(maxRows: Int32) throws  -> String?
+    
+    /**
+     * The `:find` variables, in column order.
+     */
+    func vars()  -> [String]
+    
+}
+/**
+ * The rows of one query answer, in batches.
+ */
+open class MiniGrafCursor: MiniGrafCursorProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_minigraf_ffi_fn_clone_minigrafcursor(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_minigraf_ffi_fn_free_minigrafcursor(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Release the cursor. Later `next_batch` calls return `None`.
+     */
+open func close()  {try! rustCall() {
+    uniffi_minigraf_ffi_fn_method_minigrafcursor_close(
+            self.uniffiCloneHandle(),$0
+    )
+}
+}
+    
+    /**
+     * The next batch of at most `max_rows` rows (0 counts as 1), as a JSON
+     * array of rows encoded like `execute()`'s `results`; `None` at the end
+     * or after `close()`. A batch is never empty.
+     */
+open func nextBatch(maxRows: Int32)throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafcursor_next_batch(
+            self.uniffiCloneHandle(),
+        FfiConverterInt32.lower(maxRows),$0
+    )
+})
+}
+    
+    /**
+     * The `:find` variables, in column order.
+     */
+open func vars() -> [String]  {
+    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+    uniffi_minigraf_ffi_fn_method_minigrafcursor_vars(
+            self.uniffiCloneHandle(),$0
+    )
+})
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMiniGrafCursor: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = MiniGrafCursor
+
+    public static func lift(_ handle: UInt64) throws -> MiniGrafCursor {
+        return MiniGrafCursor(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: MiniGrafCursor) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MiniGrafCursor {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: MiniGrafCursor, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafCursor_lift(_ handle: UInt64) throws -> MiniGrafCursor {
+    return try FfiConverterTypeMiniGrafCursor.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafCursor_lower(_ value: MiniGrafCursor) -> UInt64 {
+    return FfiConverterTypeMiniGrafCursor.lower(value)
+}
+
+
+
+
+
+
 public protocol MiniGrafDbProtocol: AnyObject, Sendable {
+    
+    /**
+     * Begin a write transaction with the database's options. See
+     * `MiniGrafWriteTransaction`.
+     */
+    func beginWrite() throws  -> MiniGrafWriteTransaction
+    
+    /**
+     * Begin a write transaction with `options`. It holds the database's
+     * write lock until it commits, rolls back or is freed: a write or a
+     * begin from another thread waits until then (this one included, while
+     * another transaction is open), and a query from another thread reads
+     * the committed state. On this thread, `execute`, `query`, `fact_log`,
+     * `prepare`, `checkpoint`, a begin and a prepared query's runs fail
+     * with INT-001 until it finishes. API-014 on a read-only database.
+     */
+    func beginWriteWith(options: TxOptions) throws  -> MiniGrafWriteTransaction
     
     func checkpoint() throws 
     
+    /**
+     * The transaction counter that `:as-of N` compares against.
+     */
+    func currentTxCount() throws  -> Int64
+    
     func execute(datalog: String) throws  -> String
+    
+    /**
+     * Stream every fact record that `filter` keeps. Checkpoints wait until
+     * the log is closed or read to the end.
+     */
+    func factLog(filter: FactFilter) throws  -> MiniGrafFactLog
+    
+    /**
+     * Parse and validate a `(query ...)` once, for running many times with
+     * different bind values in its `$name` slots. A transact, retract or
+     * rule is API-005/006/007; a slot in an attribute position is API-023.
+     */
+    func prepare(datalog: String) throws  -> MiniGrafPreparedQuery
+    
+    /**
+     * Open a cursor over a `(query ...)`. Its answer is fixed when it opens.
+     */
+    func query(datalog: String) throws  -> MiniGrafCursor
+    
+    /**
+     * Register `aggregate` under `name`, used in `:find` as `(name ?v)` and
+     * as a window function with `:over`. Each group or window partition
+     * gets its own accumulator. A throw stops the query with QRY-014.
+     */
+    func registerAggregate(name: String, aggregate: MiniGrafAggregate) throws 
+    
+    /**
+     * Register `predicate` under `name`, called in Datalog as
+     * `[(name ?v)]`. A predicate that throws stops the query with QRY-014.
+     * Open queries keep the functions that were registered when they opened.
+     */
+    func registerPredicate(name: String, predicate: MiniGrafPredicate) throws 
     
 }
 open class MiniGrafDb: MiniGrafDbProtocol, @unchecked Sendable {
@@ -533,13 +1277,66 @@ public static func openInMemory()throws  -> MiniGrafDb  {
 })
 }
     
+    /**
+     * Open a file-backed database with `options`.
+     */
+public static func openWithOptions(path: String, options: OpenOptions)throws  -> MiniGrafDb  {
+    return try  FfiConverterTypeMiniGrafDb_lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_constructor_minigrafdb_open_with_options(
+        FfiConverterString.lower(path),
+        FfiConverterTypeOpenOptions_lower(options),$0
+    )
+})
+}
+    
 
+    
+    /**
+     * Begin a write transaction with the database's options. See
+     * `MiniGrafWriteTransaction`.
+     */
+open func beginWrite()throws  -> MiniGrafWriteTransaction  {
+    return try  FfiConverterTypeMiniGrafWriteTransaction_lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafdb_begin_write(
+            self.uniffiCloneHandle(),$0
+    )
+})
+}
+    
+    /**
+     * Begin a write transaction with `options`. It holds the database's
+     * write lock until it commits, rolls back or is freed: a write or a
+     * begin from another thread waits until then (this one included, while
+     * another transaction is open), and a query from another thread reads
+     * the committed state. On this thread, `execute`, `query`, `fact_log`,
+     * `prepare`, `checkpoint`, a begin and a prepared query's runs fail
+     * with INT-001 until it finishes. API-014 on a read-only database.
+     */
+open func beginWriteWith(options: TxOptions)throws  -> MiniGrafWriteTransaction  {
+    return try  FfiConverterTypeMiniGrafWriteTransaction_lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafdb_begin_write_with(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeTxOptions_lower(options),$0
+    )
+})
+}
     
 open func checkpoint()throws   {try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
     uniffi_minigraf_ffi_fn_method_minigrafdb_checkpoint(
             self.uniffiCloneHandle(),$0
     )
 }
+}
+    
+    /**
+     * The transaction counter that `:as-of N` compares against.
+     */
+open func currentTxCount()throws  -> Int64  {
+    return try  FfiConverterInt64.lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafdb_current_tx_count(
+            self.uniffiCloneHandle(),$0
+    )
+})
 }
     
 open func execute(datalog: String)throws  -> String  {
@@ -549,6 +1346,73 @@ open func execute(datalog: String)throws  -> String  {
         FfiConverterString.lower(datalog),$0
     )
 })
+}
+    
+    /**
+     * Stream every fact record that `filter` keeps. Checkpoints wait until
+     * the log is closed or read to the end.
+     */
+open func factLog(filter: FactFilter)throws  -> MiniGrafFactLog  {
+    return try  FfiConverterTypeMiniGrafFactLog_lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafdb_fact_log(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeFactFilter_lower(filter),$0
+    )
+})
+}
+    
+    /**
+     * Parse and validate a `(query ...)` once, for running many times with
+     * different bind values in its `$name` slots. A transact, retract or
+     * rule is API-005/006/007; a slot in an attribute position is API-023.
+     */
+open func prepare(datalog: String)throws  -> MiniGrafPreparedQuery  {
+    return try  FfiConverterTypeMiniGrafPreparedQuery_lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafdb_prepare(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(datalog),$0
+    )
+})
+}
+    
+    /**
+     * Open a cursor over a `(query ...)`. Its answer is fixed when it opens.
+     */
+open func query(datalog: String)throws  -> MiniGrafCursor  {
+    return try  FfiConverterTypeMiniGrafCursor_lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafdb_query(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(datalog),$0
+    )
+})
+}
+    
+    /**
+     * Register `aggregate` under `name`, used in `:find` as `(name ?v)` and
+     * as a window function with `:over`. Each group or window partition
+     * gets its own accumulator. A throw stops the query with QRY-014.
+     */
+open func registerAggregate(name: String, aggregate: MiniGrafAggregate)throws   {try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafdb_register_aggregate(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(name),
+        FfiConverterTypeMiniGrafAggregate_lower(aggregate),$0
+    )
+}
+}
+    
+    /**
+     * Register `predicate` under `name`, called in Datalog as
+     * `[(name ?v)]`. A predicate that throws stops the query with QRY-014.
+     * Open queries keep the functions that were registered when they opened.
+     */
+open func registerPredicate(name: String, predicate: MiniGrafPredicate)throws   {try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafdb_register_predicate(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(name),
+        FfiConverterTypeMiniGrafPredicate_lower(predicate),$0
+    )
+}
 }
     
 
@@ -599,6 +1463,1948 @@ public func FfiConverterTypeMiniGrafDb_lower(_ value: MiniGrafDb) -> UInt64 {
 
 
 
+
+
+/**
+ * A forward-only stream of fact records from `MiniGrafDb.fact_log`.
+ */
+public protocol MiniGrafFactLogProtocol: AnyObject, Sendable {
+    
+    /**
+     * Stop reading and release the database.
+     */
+    func close() 
+    
+    /**
+     * The next batch of at most `max_records` records (0 counts as 1);
+     * `None` at the end or after `close()`. A batch is never empty.
+     */
+    func nextBatch(maxRecords: Int32) throws  -> [FactRecord]?
+    
+}
+/**
+ * A forward-only stream of fact records from `MiniGrafDb.fact_log`.
+ */
+open class MiniGrafFactLog: MiniGrafFactLogProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_minigraf_ffi_fn_clone_minigraffactlog(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_minigraf_ffi_fn_free_minigraffactlog(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Stop reading and release the database.
+     */
+open func close()  {try! rustCall() {
+    uniffi_minigraf_ffi_fn_method_minigraffactlog_close(
+            self.uniffiCloneHandle(),$0
+    )
+}
+}
+    
+    /**
+     * The next batch of at most `max_records` records (0 counts as 1);
+     * `None` at the end or after `close()`. A batch is never empty.
+     */
+open func nextBatch(maxRecords: Int32)throws  -> [FactRecord]?  {
+    return try  FfiConverterOptionSequenceTypeFactRecord.lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigraffactlog_next_batch(
+            self.uniffiCloneHandle(),
+        FfiConverterInt32.lower(maxRecords),$0
+    )
+})
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMiniGrafFactLog: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = MiniGrafFactLog
+
+    public static func lift(_ handle: UInt64) throws -> MiniGrafFactLog {
+        return MiniGrafFactLog(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: MiniGrafFactLog) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MiniGrafFactLog {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: MiniGrafFactLog, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafFactLog_lift(_ handle: UInt64) throws -> MiniGrafFactLog {
+    return try FfiConverterTypeMiniGrafFactLog.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafFactLog_lower(_ value: MiniGrafFactLog) -> UInt64 {
+    return FfiConverterTypeMiniGrafFactLog.lower(value)
+}
+
+
+
+
+
+
+/**
+ * Builds a new database file from fact records, keeping their transaction
+ * and valid-time bounds. The file is built at `<path>.partial` and renamed
+ * into place by `finish()`.
+ */
+public protocol MiniGrafLogWriterProtocol: AnyObject, Sendable {
+    
+    /**
+     * Close the open transaction and raise the counter to `tx_count`.
+     */
+    func advanceTxCount(txCount: Int64) throws 
+    
+    /**
+     * Append one record. A rejected record changes nothing.
+     */
+    func append(record: FactRecord) throws 
+    
+    /**
+     * Append `records` in order, stopping at the first rejected one. Its
+     * error ends with `(batch index N)`; the records before it stay appended.
+     */
+    func appendBatch(records: [FactRecord]) throws 
+    
+    /**
+     * Abandon an unfinished build, deleting `<path>.partial`. A no-op after
+     * `finish()` or `close()`.
+     */
+    func close() 
+    
+    /**
+     * Commit every record and rename the file into place. Later calls are
+     * API-018.
+     */
+    func finish() throws 
+    
+    /**
+     * `false` once `finish()` or `close()` has been called.
+     */
+    func isOpen()  -> Bool
+    
+    /**
+     * The highest `tx_count` appended or advanced to.
+     */
+    func txCount() throws  -> Int64
+    
+}
+/**
+ * Builds a new database file from fact records, keeping their transaction
+ * and valid-time bounds. The file is built at `<path>.partial` and renamed
+ * into place by `finish()`.
+ */
+open class MiniGrafLogWriter: MiniGrafLogWriterProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_minigraf_ffi_fn_clone_minigraflogwriter(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_minigraf_ffi_fn_free_minigraflogwriter(handle, $0) }
+    }
+
+    
+    /**
+     * Start building a new database at `path` (STG-043 if it exists).
+     */
+public static func create(path: String, options: OpenOptions)throws  -> MiniGrafLogWriter  {
+    return try  FfiConverterTypeMiniGrafLogWriter_lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_constructor_minigraflogwriter_create(
+        FfiConverterString.lower(path),
+        FfiConverterTypeOpenOptions_lower(options),$0
+    )
+})
+}
+    
+
+    
+    /**
+     * Close the open transaction and raise the counter to `tx_count`.
+     */
+open func advanceTxCount(txCount: Int64)throws   {try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigraflogwriter_advance_tx_count(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(txCount),$0
+    )
+}
+}
+    
+    /**
+     * Append one record. A rejected record changes nothing.
+     */
+open func append(record: FactRecord)throws   {try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigraflogwriter_append(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeFactRecord_lower(record),$0
+    )
+}
+}
+    
+    /**
+     * Append `records` in order, stopping at the first rejected one. Its
+     * error ends with `(batch index N)`; the records before it stay appended.
+     */
+open func appendBatch(records: [FactRecord])throws   {try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigraflogwriter_append_batch(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceTypeFactRecord.lower(records),$0
+    )
+}
+}
+    
+    /**
+     * Abandon an unfinished build, deleting `<path>.partial`. A no-op after
+     * `finish()` or `close()`.
+     */
+open func close()  {try! rustCall() {
+    uniffi_minigraf_ffi_fn_method_minigraflogwriter_close(
+            self.uniffiCloneHandle(),$0
+    )
+}
+}
+    
+    /**
+     * Commit every record and rename the file into place. Later calls are
+     * API-018.
+     */
+open func finish()throws   {try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigraflogwriter_finish(
+            self.uniffiCloneHandle(),$0
+    )
+}
+}
+    
+    /**
+     * `false` once `finish()` or `close()` has been called.
+     */
+open func isOpen() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_minigraf_ffi_fn_method_minigraflogwriter_is_open(
+            self.uniffiCloneHandle(),$0
+    )
+})
+}
+    
+    /**
+     * The highest `tx_count` appended or advanced to.
+     */
+open func txCount()throws  -> Int64  {
+    return try  FfiConverterInt64.lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigraflogwriter_tx_count(
+            self.uniffiCloneHandle(),$0
+    )
+})
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMiniGrafLogWriter: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = MiniGrafLogWriter
+
+    public static func lift(_ handle: UInt64) throws -> MiniGrafLogWriter {
+        return MiniGrafLogWriter(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: MiniGrafLogWriter) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MiniGrafLogWriter {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: MiniGrafLogWriter, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafLogWriter_lift(_ handle: UInt64) throws -> MiniGrafLogWriter {
+    return try FfiConverterTypeMiniGrafLogWriter.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafLogWriter_lower(_ value: MiniGrafLogWriter) -> UInt64 {
+    return FfiConverterTypeMiniGrafLogWriter.lower(value)
+}
+
+
+
+
+
+
+/**
+ * A user predicate. It may be called from any thread that queries the
+ * database, concurrently, so it must be thread-safe.
+ */
+public protocol MiniGrafPredicate: AnyObject, Sendable {
+    
+    func test(value: MiniGrafValue) throws  -> Bool
+    
+}
+/**
+ * A user predicate. It may be called from any thread that queries the
+ * database, concurrently, so it must be thread-safe.
+ */
+open class MiniGrafPredicateImpl: MiniGrafPredicate, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_minigraf_ffi_fn_clone_minigrafpredicate(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_minigraf_ffi_fn_free_minigrafpredicate(handle, $0) }
+    }
+
+    
+
+    
+open func test(value: MiniGrafValue)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeMiniGrafUdfError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafpredicate_test(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeMiniGrafValue_lower(value),$0
+    )
+})
+}
+    
+
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceMiniGrafPredicate {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceMiniGrafPredicate = UniffiVTableCallbackInterfaceMiniGrafPredicate(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeMiniGrafPredicate.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface MiniGrafPredicate: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeMiniGrafPredicate.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface MiniGrafPredicate: handle missing in uniffiClone")
+            }
+        },
+        test: { (
+            uniffiHandle: UInt64,
+            value: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<Int8>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> Bool in
+                guard let uniffiObj = try? FfiConverterTypeMiniGrafPredicate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.test(
+                     value: try FfiConverterTypeMiniGrafValue_lift(value)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterBool.lower($0) }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeMiniGrafUdfError_lower
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceMiniGrafPredicate> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceMiniGrafPredicate>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitMiniGrafPredicate() {
+    uniffi_minigraf_ffi_fn_init_callback_vtable_minigrafpredicate(UniffiCallbackInterfaceMiniGrafPredicate.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMiniGrafPredicate: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<MiniGrafPredicate>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = MiniGrafPredicate
+
+    public static func lift(_ handle: UInt64) throws -> MiniGrafPredicate {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return MiniGrafPredicateImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: MiniGrafPredicate) -> UInt64 {
+         if let rustImpl = value as? MiniGrafPredicateImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MiniGrafPredicate {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: MiniGrafPredicate, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafPredicate_lift(_ handle: UInt64) throws -> MiniGrafPredicate {
+    return try FfiConverterTypeMiniGrafPredicate.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafPredicate_lower(_ value: MiniGrafPredicate) -> UInt64 {
+    return FfiConverterTypeMiniGrafPredicate.lower(value)
+}
+
+
+
+
+
+
+/**
+ * A query parsed once by `MiniGrafDb.prepare`, run with bind values. It
+ * keeps its database open until both are freed, and each run reads the
+ * database as it is then.
+ */
+public protocol MiniGrafPreparedQueryProtocol: AnyObject, Sendable {
+    
+    /**
+     * Run the query with `bindings` (slot name without its `$` to bind
+     * value) and return its result as JSON, encoded like
+     * `MiniGrafDb.execute`. Names the query does not use are ignored. A
+     * missing slot is API-022.
+     */
+    func execute(bindings: [String: MiniGrafBindValue]) throws  -> String
+    
+    /**
+     * Run the query with `bindings` and return a cursor over its rows. The
+     * answer is fixed when the cursor opens.
+     */
+    func query(bindings: [String: MiniGrafBindValue]) throws  -> MiniGrafCursor
+    
+    /**
+     * A new prepared query that may derive at most `n` facts; this one is
+     * unchanged. An allowed `:max-derived-facts` or `:max-results` in the
+     * query still overrides it. `i64::MAX` means no limit. Negative values return
+     * API-017. `OpenOptions.allow_overrides` does not restrict this method.
+     */
+    func withMaxDerivedFacts(n: Int64) throws  -> MiniGrafPreparedQuery
+    
+    /**
+     * A new prepared query whose rule strata may run at most `n` rounds
+     * (INT-020 beyond); this one is unchanged. An allowed `:max-iterations`
+     * in the query still overrides it. Takes its argument as
+     * `with_max_derived_facts` does.
+     */
+    func withMaxIterations(n: Int64) throws  -> MiniGrafPreparedQuery
+    
+    /**
+     * A new prepared query that may hold at most `bytes` bytes (QRY-012
+     * beyond); this one is unchanged. `0` lets only queries that hold no
+     * state run. Takes its argument as `with_max_derived_facts` does.
+     */
+    func withQueryMemoryLimit(bytes: Int64) throws  -> MiniGrafPreparedQuery
+    
+}
+/**
+ * A query parsed once by `MiniGrafDb.prepare`, run with bind values. It
+ * keeps its database open until both are freed, and each run reads the
+ * database as it is then.
+ */
+open class MiniGrafPreparedQuery: MiniGrafPreparedQueryProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_minigraf_ffi_fn_clone_minigrafpreparedquery(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_minigraf_ffi_fn_free_minigrafpreparedquery(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Run the query with `bindings` (slot name without its `$` to bind
+     * value) and return its result as JSON, encoded like
+     * `MiniGrafDb.execute`. Names the query does not use are ignored. A
+     * missing slot is API-022.
+     */
+open func execute(bindings: [String: MiniGrafBindValue])throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafpreparedquery_execute(
+            self.uniffiCloneHandle(),
+        FfiConverterDictionaryStringTypeMiniGrafBindValue.lower(bindings),$0
+    )
+})
+}
+    
+    /**
+     * Run the query with `bindings` and return a cursor over its rows. The
+     * answer is fixed when the cursor opens.
+     */
+open func query(bindings: [String: MiniGrafBindValue])throws  -> MiniGrafCursor  {
+    return try  FfiConverterTypeMiniGrafCursor_lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafpreparedquery_query(
+            self.uniffiCloneHandle(),
+        FfiConverterDictionaryStringTypeMiniGrafBindValue.lower(bindings),$0
+    )
+})
+}
+    
+    /**
+     * A new prepared query that may derive at most `n` facts; this one is
+     * unchanged. An allowed `:max-derived-facts` or `:max-results` in the
+     * query still overrides it. `i64::MAX` means no limit. Negative values return
+     * API-017. `OpenOptions.allow_overrides` does not restrict this method.
+     */
+open func withMaxDerivedFacts(n: Int64)throws  -> MiniGrafPreparedQuery  {
+    return try  FfiConverterTypeMiniGrafPreparedQuery_lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafpreparedquery_with_max_derived_facts(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(n),$0
+    )
+})
+}
+    
+    /**
+     * A new prepared query whose rule strata may run at most `n` rounds
+     * (INT-020 beyond); this one is unchanged. An allowed `:max-iterations`
+     * in the query still overrides it. Takes its argument as
+     * `with_max_derived_facts` does.
+     */
+open func withMaxIterations(n: Int64)throws  -> MiniGrafPreparedQuery  {
+    return try  FfiConverterTypeMiniGrafPreparedQuery_lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafpreparedquery_with_max_iterations(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(n),$0
+    )
+})
+}
+    
+    /**
+     * A new prepared query that may hold at most `bytes` bytes (QRY-012
+     * beyond); this one is unchanged. `0` lets only queries that hold no
+     * state run. Takes its argument as `with_max_derived_facts` does.
+     */
+open func withQueryMemoryLimit(bytes: Int64)throws  -> MiniGrafPreparedQuery  {
+    return try  FfiConverterTypeMiniGrafPreparedQuery_lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafpreparedquery_with_query_memory_limit(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(bytes),$0
+    )
+})
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMiniGrafPreparedQuery: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = MiniGrafPreparedQuery
+
+    public static func lift(_ handle: UInt64) throws -> MiniGrafPreparedQuery {
+        return MiniGrafPreparedQuery(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: MiniGrafPreparedQuery) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MiniGrafPreparedQuery {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: MiniGrafPreparedQuery, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafPreparedQuery_lift(_ handle: UInt64) throws -> MiniGrafPreparedQuery {
+    return try FfiConverterTypeMiniGrafPreparedQuery.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafPreparedQuery_lower(_ value: MiniGrafPreparedQuery) -> UInt64 {
+    return FfiConverterTypeMiniGrafPreparedQuery.lower(value)
+}
+
+
+
+
+
+
+/**
+ * A write transaction from `MiniGrafDb.begin_write`.
+ *
+ * `execute` runs one statement inside it: a `transact`/`retract` is staged
+ * and returns `{"ok":true}`, a `query` reads the committed facts plus the
+ * staged ones, and a `rule` is registered at once (a rollback keeps it). A
+ * statement that fails stages nothing and leaves the transaction open.
+ * `commit` applies everything as one transaction; `rollback` discards it.
+ *
+ * Once it committed (or failed to) or rolled back, it is finished: `execute`,
+ * `incoming_refs` and `commit` fail with API-018, and `rollback` and
+ * freeing it do nothing. Freed while open, it rolls back. Each call runs
+ * whole: one used from two threads at once runs their calls one after the
+ * other. It may be used and finished on any thread; INT-001 stays on the
+ * thread that began it. It keeps its database open until it is freed.
+ *
+ * A user function cannot call the transaction whose statement it runs in:
+ * there `execute`, `incoming_refs`, `commit` and `rollback` fail with INT-001 and change
+ * nothing, and `is_open` is true.
+ */
+public protocol MiniGrafWriteTransactionProtocol: AnyObject, Sendable {
+    
+    /**
+     * Commit every staged change as one transaction. A commit that fails
+     * rolls the transaction back; either way it is finished.
+     */
+    func commit() throws 
+    
+    /**
+     * Run one Datalog command inside the transaction. Returns the JSON
+     * `MiniGrafDb.execute` returns for the same core result.
+     */
+    func execute(datalog: String) throws  -> String
+    
+    /**
+     * Look up incoming scalar references visible to this write transaction (v3).
+     * The lookup sees earlier writes in this transaction without making any writes.
+     * Only stored top-level Ref values count, excluding Keywords, Strings, set members and
+     * derived facts. Valid time is ignored, including future and expired
+     * assertions; the newest assertion or retraction decides whether a link lives.
+     *
+     * `max_links` limits distinct pairs. `max_records` counts every fact version
+     * inspected across all layers, including superseded versions, retractions
+     * and lookahead. Zero is a real limit. Exhaustion contains no partial list:
+     * require `Complete` before deleting, or retry with larger budgets.
+     *
+     * Callback reentry is INT-001 before locking; a finished transaction is
+     * API-018 before argument validation. Invalid UUIDs and negative or
+     * unrepresentable budgets are API-017. Read failures remain errors.
+     */
+    func incomingRefs(target: String, maxLinks: Int64, maxRecords: Int64) throws  -> IncomingRefs
+    
+    /**
+     * Whether the transaction is still open.
+     */
+    func isOpen()  -> Bool
+    
+    /**
+     * Discard every staged change. Does nothing on a finished transaction.
+     */
+    func rollback() throws 
+    
+}
+/**
+ * A write transaction from `MiniGrafDb.begin_write`.
+ *
+ * `execute` runs one statement inside it: a `transact`/`retract` is staged
+ * and returns `{"ok":true}`, a `query` reads the committed facts plus the
+ * staged ones, and a `rule` is registered at once (a rollback keeps it). A
+ * statement that fails stages nothing and leaves the transaction open.
+ * `commit` applies everything as one transaction; `rollback` discards it.
+ *
+ * Once it committed (or failed to) or rolled back, it is finished: `execute`,
+ * `incoming_refs` and `commit` fail with API-018, and `rollback` and
+ * freeing it do nothing. Freed while open, it rolls back. Each call runs
+ * whole: one used from two threads at once runs their calls one after the
+ * other. It may be used and finished on any thread; INT-001 stays on the
+ * thread that began it. It keeps its database open until it is freed.
+ *
+ * A user function cannot call the transaction whose statement it runs in:
+ * there `execute`, `incoming_refs`, `commit` and `rollback` fail with INT-001 and change
+ * nothing, and `is_open` is true.
+ */
+open class MiniGrafWriteTransaction: MiniGrafWriteTransactionProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_minigraf_ffi_fn_clone_minigrafwritetransaction(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_minigraf_ffi_fn_free_minigrafwritetransaction(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Commit every staged change as one transaction. A commit that fails
+     * rolls the transaction back; either way it is finished.
+     */
+open func commit()throws   {try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafwritetransaction_commit(
+            self.uniffiCloneHandle(),$0
+    )
+}
+}
+    
+    /**
+     * Run one Datalog command inside the transaction. Returns the JSON
+     * `MiniGrafDb.execute` returns for the same core result.
+     */
+open func execute(datalog: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafwritetransaction_execute(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(datalog),$0
+    )
+})
+}
+    
+    /**
+     * Look up incoming scalar references visible to this write transaction (v3).
+     * The lookup sees earlier writes in this transaction without making any writes.
+     * Only stored top-level Ref values count, excluding Keywords, Strings, set members and
+     * derived facts. Valid time is ignored, including future and expired
+     * assertions; the newest assertion or retraction decides whether a link lives.
+     *
+     * `max_links` limits distinct pairs. `max_records` counts every fact version
+     * inspected across all layers, including superseded versions, retractions
+     * and lookahead. Zero is a real limit. Exhaustion contains no partial list:
+     * require `Complete` before deleting, or retry with larger budgets.
+     *
+     * Callback reentry is INT-001 before locking; a finished transaction is
+     * API-018 before argument validation. Invalid UUIDs and negative or
+     * unrepresentable budgets are API-017. Read failures remain errors.
+     */
+open func incomingRefs(target: String, maxLinks: Int64, maxRecords: Int64)throws  -> IncomingRefs  {
+    return try  FfiConverterTypeIncomingRefs_lift(try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafwritetransaction_incoming_refs(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(target),
+        FfiConverterInt64.lower(maxLinks),
+        FfiConverterInt64.lower(maxRecords),$0
+    )
+})
+}
+    
+    /**
+     * Whether the transaction is still open.
+     */
+open func isOpen() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_minigraf_ffi_fn_method_minigrafwritetransaction_is_open(
+            self.uniffiCloneHandle(),$0
+    )
+})
+}
+    
+    /**
+     * Discard every staged change. Does nothing on a finished transaction.
+     */
+open func rollback()throws   {try rustCallWithError(FfiConverterTypeMiniGrafError_lift) {
+    uniffi_minigraf_ffi_fn_method_minigrafwritetransaction_rollback(
+            self.uniffiCloneHandle(),$0
+    )
+}
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMiniGrafWriteTransaction: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = MiniGrafWriteTransaction
+
+    public static func lift(_ handle: UInt64) throws -> MiniGrafWriteTransaction {
+        return MiniGrafWriteTransaction(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: MiniGrafWriteTransaction) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MiniGrafWriteTransaction {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: MiniGrafWriteTransaction, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafWriteTransaction_lift(_ handle: UInt64) throws -> MiniGrafWriteTransaction {
+    return try FfiConverterTypeMiniGrafWriteTransaction.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafWriteTransaction_lower(_ value: MiniGrafWriteTransaction) -> UInt64 {
+    return FfiConverterTypeMiniGrafWriteTransaction.lower(value)
+}
+
+
+
+
+/**
+ * Which records a fact log returns. Every field is optional; the ones that
+ * are set must all match.
+ */
+public struct FactFilter: Equatable, Hashable {
+    /**
+     * Keep these attributes (combined with `attribute_prefixes`, either matches).
+     */
+    public var attributes: [String]?
+    /**
+     * Keep attributes starting with one of these, such as `":ingestion/"`.
+     */
+    public var attributePrefixes: [String]?
+    /**
+     * Keep these entity UUID strings.
+     */
+    public var entities: [String]?
+    /**
+     * Lowest `tx_count` kept (inclusive).
+     */
+    public var txFrom: Int64?
+    /**
+     * Highest `tx_count` kept (inclusive).
+     */
+    public var txTo: Int64?
+    public var order: FactOrder?
+    /**
+     * In `Tx` order, the most records held in memory at once.
+     */
+    public var window: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Keep these attributes (combined with `attribute_prefixes`, either matches).
+         */attributes: [String]? = nil, 
+        /**
+         * Keep attributes starting with one of these, such as `":ingestion/"`.
+         */attributePrefixes: [String]? = nil, 
+        /**
+         * Keep these entity UUID strings.
+         */entities: [String]? = nil, 
+        /**
+         * Lowest `tx_count` kept (inclusive).
+         */txFrom: Int64? = nil, 
+        /**
+         * Highest `tx_count` kept (inclusive).
+         */txTo: Int64? = nil, order: FactOrder? = nil, 
+        /**
+         * In `Tx` order, the most records held in memory at once.
+         */window: Int64? = nil) {
+        self.attributes = attributes
+        self.attributePrefixes = attributePrefixes
+        self.entities = entities
+        self.txFrom = txFrom
+        self.txTo = txTo
+        self.order = order
+        self.window = window
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FactFilter: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFactFilter: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FactFilter {
+        return
+            try FactFilter(
+                attributes: FfiConverterOptionSequenceString.read(from: &buf), 
+                attributePrefixes: FfiConverterOptionSequenceString.read(from: &buf), 
+                entities: FfiConverterOptionSequenceString.read(from: &buf), 
+                txFrom: FfiConverterOptionInt64.read(from: &buf), 
+                txTo: FfiConverterOptionInt64.read(from: &buf), 
+                order: FfiConverterOptionTypeFactOrder.read(from: &buf), 
+                window: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FactFilter, into buf: inout [UInt8]) {
+        FfiConverterOptionSequenceString.write(value.attributes, into: &buf)
+        FfiConverterOptionSequenceString.write(value.attributePrefixes, into: &buf)
+        FfiConverterOptionSequenceString.write(value.entities, into: &buf)
+        FfiConverterOptionInt64.write(value.txFrom, into: &buf)
+        FfiConverterOptionInt64.write(value.txTo, into: &buf)
+        FfiConverterOptionTypeFactOrder.write(value.order, into: &buf)
+        FfiConverterOptionInt64.write(value.window, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFactFilter_lift(_ buf: RustBuffer) throws -> FactFilter {
+    return try FfiConverterTypeFactFilter.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFactFilter_lower(_ value: FactFilter) -> RustBuffer {
+    return FfiConverterTypeFactFilter.lower(value)
+}
+
+
+/**
+ * One fact-log record: an assertion or a retraction, with its transaction
+ * and valid-time bounds. `valid_to` = 9223372036854775807 (i64 max) is forever.
+ */
+public struct FactRecord: Equatable, Hashable {
+    /**
+     * The entity UUID string.
+     */
+    public var entity: String
+    public var attribute: String
+    public var value: MiniGrafValue
+    public var txCount: Int64
+    public var txId: Int64
+    public var validFrom: Int64
+    public var validTo: Int64
+    public var asserted: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The entity UUID string.
+         */entity: String, attribute: String, value: MiniGrafValue, txCount: Int64, txId: Int64, validFrom: Int64, validTo: Int64, asserted: Bool) {
+        self.entity = entity
+        self.attribute = attribute
+        self.value = value
+        self.txCount = txCount
+        self.txId = txId
+        self.validFrom = validFrom
+        self.validTo = validTo
+        self.asserted = asserted
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FactRecord: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFactRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FactRecord {
+        return
+            try FactRecord(
+                entity: FfiConverterString.read(from: &buf), 
+                attribute: FfiConverterString.read(from: &buf), 
+                value: FfiConverterTypeMiniGrafValue.read(from: &buf), 
+                txCount: FfiConverterInt64.read(from: &buf), 
+                txId: FfiConverterInt64.read(from: &buf), 
+                validFrom: FfiConverterInt64.read(from: &buf), 
+                validTo: FfiConverterInt64.read(from: &buf), 
+                asserted: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FactRecord, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.entity, into: &buf)
+        FfiConverterString.write(value.attribute, into: &buf)
+        FfiConverterTypeMiniGrafValue.write(value.value, into: &buf)
+        FfiConverterInt64.write(value.txCount, into: &buf)
+        FfiConverterInt64.write(value.txId, into: &buf)
+        FfiConverterInt64.write(value.validFrom, into: &buf)
+        FfiConverterInt64.write(value.validTo, into: &buf)
+        FfiConverterBool.write(value.asserted, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFactRecord_lift(_ buf: RustBuffer) throws -> FactRecord {
+    return try FfiConverterTypeFactRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFactRecord_lower(_ value: FactRecord) -> RustBuffer {
+    return FfiConverterTypeFactRecord.lower(value)
+}
+
+
+/**
+ * One incoming scalar reference (v3). Result order is unspecified.
+ */
+public struct IncomingRef: Equatable, Hashable {
+    /**
+     * Canonical UUID string of the entity containing the reference.
+     */
+    public var source: String
+    /**
+     * Attribute containing the reference.
+     */
+    public var attribute: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Canonical UUID string of the entity containing the reference.
+         */source: String, 
+        /**
+         * Attribute containing the reference.
+         */attribute: String) {
+        self.source = source
+        self.attribute = attribute
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension IncomingRef: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIncomingRef: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IncomingRef {
+        return
+            try IncomingRef(
+                source: FfiConverterString.read(from: &buf), 
+                attribute: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: IncomingRef, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.source, into: &buf)
+        FfiConverterString.write(value.attribute, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIncomingRef_lift(_ buf: RustBuffer) throws -> IncomingRef {
+    return try FfiConverterTypeIncomingRef.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIncomingRef_lower(_ value: IncomingRef) -> RustBuffer {
+    return FfiConverterTypeIncomingRef.lower(value)
+}
+
+
+/**
+ * Options for `MiniGrafDb.open_with_options` and `MiniGrafLogWriter.create`.
+ * Every field is optional; an absent field keeps the Rust default.
+ */
+public struct OpenOptions: Equatable, Hashable {
+    /**
+     * Open read-only: shared lock, nothing written, writes fail with API-014.
+     */
+    public var readOnly: Bool?
+    /**
+     * Pages (4 KB each) in the page cache. Default 256.
+     */
+    public var pageCacheSize: Int64?
+    /**
+     * Open even when the filesystem cannot lock files. Default false.
+     */
+    public var allowUnlocked: Bool?
+    /**
+     * WAL entries before an automatic checkpoint. Default 1000. The maximum
+     * (i64::MAX, 9223372036854775807) means never: no automatic checkpoint
+     * and no checkpoint when the handle closes; call `checkpoint()` yourself.
+     */
+    public var walCheckpointThreshold: Int64?
+    /**
+     * Facts a recursive rule may derive per iteration. Default 1,000,000.
+     */
+    public var maxDerivedFacts: Int64?
+    /**
+     * Deprecated alias of `max_derived_facts`; the lower of the two applies.
+     */
+    public var maxResults: Int64?
+    /**
+     * WAL durability. Default `Full`.
+     */
+    public var synchronous: SyncMode?
+    /**
+     * The most bytes one query may hold; a query that would hold more fails
+     * with QRY-012. The maximum (i64::MAX, 9223372036854775807) means no
+     * limit, the default.
+     */
+    public var queryMemoryLimit: Int64?
+    /**
+     * Keywords that query text may use to override settings. If omitted, use `overridable_defaults()`.
+     * A list replaces the defaults. An empty list rejects every override (API-025).
+     */
+    public var allowOverrides: [Overridable]?
+    /**
+     * Facts one transaction stages before a file database writes them in
+     * chunks. Default 65,536; clamped to 1..=1,000,000.
+     */
+    public var transactionChunkFacts: Int64?
+    /**
+     * Rounds one stratum of a rule query may run; more fail with INT-020.
+     * Default 1,000,000. The maximum (i64::MAX) means no limit.
+     */
+    public var maxIterations: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Open read-only: shared lock, nothing written, writes fail with API-014.
+         */readOnly: Bool? = nil, 
+        /**
+         * Pages (4 KB each) in the page cache. Default 256.
+         */pageCacheSize: Int64? = nil, 
+        /**
+         * Open even when the filesystem cannot lock files. Default false.
+         */allowUnlocked: Bool? = nil, 
+        /**
+         * WAL entries before an automatic checkpoint. Default 1000. The maximum
+         * (i64::MAX, 9223372036854775807) means never: no automatic checkpoint
+         * and no checkpoint when the handle closes; call `checkpoint()` yourself.
+         */walCheckpointThreshold: Int64? = nil, 
+        /**
+         * Facts a recursive rule may derive per iteration. Default 1,000,000.
+         */maxDerivedFacts: Int64? = nil, 
+        /**
+         * Deprecated alias of `max_derived_facts`; the lower of the two applies.
+         */maxResults: Int64? = nil, 
+        /**
+         * WAL durability. Default `Full`.
+         */synchronous: SyncMode? = nil, 
+        /**
+         * The most bytes one query may hold; a query that would hold more fails
+         * with QRY-012. The maximum (i64::MAX, 9223372036854775807) means no
+         * limit, the default.
+         */queryMemoryLimit: Int64? = nil, 
+        /**
+         * Keywords that query text may use to override settings. If omitted, use `overridable_defaults()`.
+         * A list replaces the defaults. An empty list rejects every override (API-025).
+         */allowOverrides: [Overridable]? = nil, 
+        /**
+         * Facts one transaction stages before a file database writes them in
+         * chunks. Default 65,536; clamped to 1..=1,000,000.
+         */transactionChunkFacts: Int64? = nil, 
+        /**
+         * Rounds one stratum of a rule query may run; more fail with INT-020.
+         * Default 1,000,000. The maximum (i64::MAX) means no limit.
+         */maxIterations: Int64? = nil) {
+        self.readOnly = readOnly
+        self.pageCacheSize = pageCacheSize
+        self.allowUnlocked = allowUnlocked
+        self.walCheckpointThreshold = walCheckpointThreshold
+        self.maxDerivedFacts = maxDerivedFacts
+        self.maxResults = maxResults
+        self.synchronous = synchronous
+        self.queryMemoryLimit = queryMemoryLimit
+        self.allowOverrides = allowOverrides
+        self.transactionChunkFacts = transactionChunkFacts
+        self.maxIterations = maxIterations
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension OpenOptions: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOpenOptions: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OpenOptions {
+        return
+            try OpenOptions(
+                readOnly: FfiConverterOptionBool.read(from: &buf), 
+                pageCacheSize: FfiConverterOptionInt64.read(from: &buf), 
+                allowUnlocked: FfiConverterOptionBool.read(from: &buf), 
+                walCheckpointThreshold: FfiConverterOptionInt64.read(from: &buf), 
+                maxDerivedFacts: FfiConverterOptionInt64.read(from: &buf), 
+                maxResults: FfiConverterOptionInt64.read(from: &buf), 
+                synchronous: FfiConverterOptionTypeSyncMode.read(from: &buf), 
+                queryMemoryLimit: FfiConverterOptionInt64.read(from: &buf), 
+                allowOverrides: FfiConverterOptionSequenceTypeOverridable.read(from: &buf), 
+                transactionChunkFacts: FfiConverterOptionInt64.read(from: &buf), 
+                maxIterations: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OpenOptions, into buf: inout [UInt8]) {
+        FfiConverterOptionBool.write(value.readOnly, into: &buf)
+        FfiConverterOptionInt64.write(value.pageCacheSize, into: &buf)
+        FfiConverterOptionBool.write(value.allowUnlocked, into: &buf)
+        FfiConverterOptionInt64.write(value.walCheckpointThreshold, into: &buf)
+        FfiConverterOptionInt64.write(value.maxDerivedFacts, into: &buf)
+        FfiConverterOptionInt64.write(value.maxResults, into: &buf)
+        FfiConverterOptionTypeSyncMode.write(value.synchronous, into: &buf)
+        FfiConverterOptionInt64.write(value.queryMemoryLimit, into: &buf)
+        FfiConverterOptionSequenceTypeOverridable.write(value.allowOverrides, into: &buf)
+        FfiConverterOptionInt64.write(value.transactionChunkFacts, into: &buf)
+        FfiConverterOptionInt64.write(value.maxIterations, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOpenOptions_lift(_ buf: RustBuffer) throws -> OpenOptions {
+    return try FfiConverterTypeOpenOptions.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOpenOptions_lower(_ value: OpenOptions) -> RustBuffer {
+    return FfiConverterTypeOpenOptions.lower(value)
+}
+
+
+/**
+ * Options for `MiniGrafDb.begin_write_with`. Every field is optional; an
+ * absent field is the database's value. See the Rust `TxOptions`.
+ */
+public struct TxOptions: Equatable, Hashable {
+    /**
+     * This transaction's WAL durability. Absent: the database's
+     * `OpenOptions.synchronous`. No effect in memory or on a transaction
+     * that becomes large, which commits as a checkpoint.
+     */
+    public var synchronous: SyncMode?
+    /**
+     * Facts this transaction stages before a file database writes them in
+     * chunks. Absent: the database's `transaction_chunk_facts`. Clamped to
+     * 1..=1,000,000; negative is API-017.
+     */
+    public var chunkFacts: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * This transaction's WAL durability. Absent: the database's
+         * `OpenOptions.synchronous`. No effect in memory or on a transaction
+         * that becomes large, which commits as a checkpoint.
+         */synchronous: SyncMode? = nil, 
+        /**
+         * Facts this transaction stages before a file database writes them in
+         * chunks. Absent: the database's `transaction_chunk_facts`. Clamped to
+         * 1..=1,000,000; negative is API-017.
+         */chunkFacts: Int64? = nil) {
+        self.synchronous = synchronous
+        self.chunkFacts = chunkFacts
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension TxOptions: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTxOptions: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TxOptions {
+        return
+            try TxOptions(
+                synchronous: FfiConverterOptionTypeSyncMode.read(from: &buf), 
+                chunkFacts: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TxOptions, into buf: inout [UInt8]) {
+        FfiConverterOptionTypeSyncMode.write(value.synchronous, into: &buf)
+        FfiConverterOptionInt64.write(value.chunkFacts, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTxOptions_lift(_ buf: RustBuffer) throws -> TxOptions {
+    return try FfiConverterTypeTxOptions.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTxOptions_lower(_ value: TxOptions) -> RustBuffer {
+    return FfiConverterTypeTxOptions.lower(value)
+}
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * The order of a fact log.
+ */
+
+public enum FactOrder: Equatable, Hashable {
+    
+    /**
+     * Ascending `tx_count`, each transaction's records together (the default).
+     */
+    case tx
+    /**
+     * The cheapest order to read, in one scan.
+     */
+    case storage
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FactOrder: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFactOrder: FfiConverterRustBuffer {
+    typealias SwiftType = FactOrder
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FactOrder {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .tx
+        
+        case 2: return .storage
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FactOrder, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .tx:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .storage:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFactOrder_lift(_ buf: RustBuffer) throws -> FactOrder {
+    return try FfiConverterTypeFactOrder.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFactOrder_lower(_ value: FactOrder) -> RustBuffer {
+    return FfiConverterTypeFactOrder.lower(value)
+}
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * The budget that prevented complete discovery (v3).
+ */
+
+public enum IncomingRefBudget: Equatable, Hashable {
+    
+    case links
+    case records
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension IncomingRefBudget: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIncomingRefBudget: FfiConverterRustBuffer {
+    typealias SwiftType = IncomingRefBudget
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IncomingRefBudget {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .links
+        
+        case 2: return .records
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: IncomingRefBudget, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .links:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .records:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIncomingRefBudget_lift(_ buf: RustBuffer) throws -> IncomingRefBudget {
+    return try FfiConverterTypeIncomingRefBudget.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIncomingRefBudget_lower(_ value: IncomingRefBudget) -> RustBuffer {
+    return FfiConverterTypeIncomingRefBudget.lower(value)
+}
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * Complete incoming references, or exhaustion without a partial list (v3).
+ * Require `Complete` before deleting; retry or abandon on `Exhausted`.
+ */
+
+public enum IncomingRefs: Equatable, Hashable {
+    
+    case complete(links: [IncomingRef], recordsExamined: Int64
+    )
+    case exhausted(budget: IncomingRefBudget, recordsExamined: Int64
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension IncomingRefs: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIncomingRefs: FfiConverterRustBuffer {
+    typealias SwiftType = IncomingRefs
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IncomingRefs {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .complete(links: try FfiConverterSequenceTypeIncomingRef.read(from: &buf), recordsExamined: try FfiConverterInt64.read(from: &buf)
+        )
+        
+        case 2: return .exhausted(budget: try FfiConverterTypeIncomingRefBudget.read(from: &buf), recordsExamined: try FfiConverterInt64.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: IncomingRefs, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .complete(links,recordsExamined):
+            writeInt(&buf, Int32(1))
+            FfiConverterSequenceTypeIncomingRef.write(links, into: &buf)
+            FfiConverterInt64.write(recordsExamined, into: &buf)
+            
+        
+        case let .exhausted(budget,recordsExamined):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeIncomingRefBudget.write(budget, into: &buf)
+            FfiConverterInt64.write(recordsExamined, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIncomingRefs_lift(_ buf: RustBuffer) throws -> IncomingRefs {
+    return try FfiConverterTypeIncomingRefs.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIncomingRefs_lower(_ value: IncomingRefs) -> RustBuffer {
+    return FfiConverterTypeIncomingRefs.lower(value)
+}
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * The value of one `$slot` of a prepared query.
+ *
+ * `Value` fills an entity position with a `Ref`, and a value, expression or
+ * rule-argument position. `Entity` fills an entity position, and the others
+ * as a `Ref`. `TxCount` and `Timestamp` fill `:as-of`; `Timestamp` and
+ * `AnyValidTime` fill `:valid-at`. A bind value of the wrong kind for its
+ * slot is API-024.
+ */
+
+public enum MiniGrafBindValue: Equatable, Hashable {
+    
+    case value(value: MiniGrafValue
+    )
+    /**
+     * An entity UUID string.
+     */
+    case entity(uuid: String
+    )
+    /**
+     * The counter `:as-of N` compares against; negative is API-017.
+     */
+    case txCount(value: Int64
+    )
+    /**
+     * Unix milliseconds.
+     */
+    case timestamp(value: Int64
+    )
+    case anyValidTime
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MiniGrafBindValue: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMiniGrafBindValue: FfiConverterRustBuffer {
+    typealias SwiftType = MiniGrafBindValue
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MiniGrafBindValue {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .value(value: try FfiConverterTypeMiniGrafValue.read(from: &buf)
+        )
+        
+        case 2: return .entity(uuid: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 3: return .txCount(value: try FfiConverterInt64.read(from: &buf)
+        )
+        
+        case 4: return .timestamp(value: try FfiConverterInt64.read(from: &buf)
+        )
+        
+        case 5: return .anyValidTime
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MiniGrafBindValue, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .value(value):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeMiniGrafValue.write(value, into: &buf)
+            
+        
+        case let .entity(uuid):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(uuid, into: &buf)
+            
+        
+        case let .txCount(value):
+            writeInt(&buf, Int32(3))
+            FfiConverterInt64.write(value, into: &buf)
+            
+        
+        case let .timestamp(value):
+            writeInt(&buf, Int32(4))
+            FfiConverterInt64.write(value, into: &buf)
+            
+        
+        case .anyValidTime:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafBindValue_lift(_ buf: RustBuffer) throws -> MiniGrafBindValue {
+    return try FfiConverterTypeMiniGrafBindValue.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafBindValue_lower(_ value: MiniGrafBindValue) -> RustBuffer {
+    return FfiConverterTypeMiniGrafBindValue.lower(value)
+}
+
+
+
 public enum MiniGrafError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
@@ -610,6 +3416,12 @@ public enum MiniGrafError: Swift.Error, Equatable, Hashable, Foundation.Localize
     case Parse(msg: String
     )
     case Other(msg: String
+    )
+    /**
+     * An API call rejected because of a bad argument, a closed object or an
+     * invalid query binding. The message starts with its `API-` code.
+     */
+    case Api(msg: String
     )
 
     
@@ -652,6 +3464,9 @@ public struct FfiConverterTypeMiniGrafError: FfiConverterRustBuffer {
         case 4: return .Other(
             msg: try FfiConverterString.read(from: &buf)
             )
+        case 5: return .Api(
+            msg: try FfiConverterString.read(from: &buf)
+            )
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -683,6 +3498,11 @@ public struct FfiConverterTypeMiniGrafError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(4))
             FfiConverterString.write(msg, into: &buf)
             
+        
+        case let .Api(msg):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(msg, into: &buf)
+            
         }
     }
 }
@@ -702,6 +3522,745 @@ public func FfiConverterTypeMiniGrafError_lower(_ value: MiniGrafError) -> RustB
     return FfiConverterTypeMiniGrafError.lower(value)
 }
 
+
+/**
+ * Why a user function failed. A callback that throws anything else is
+ * mapped to this. The query stops with QRY-014, which carries `msg`.
+ */
+public enum MiniGrafUdfError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    case Failed(msg: String
+    )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension MiniGrafUdfError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMiniGrafUdfError: FfiConverterRustBuffer {
+    typealias SwiftType = MiniGrafUdfError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MiniGrafUdfError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .Failed(
+            msg: try FfiConverterString.read(from: &buf)
+            )
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MiniGrafUdfError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case let .Failed(msg):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(msg, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafUdfError_lift(_ buf: RustBuffer) throws -> MiniGrafUdfError {
+    return try FfiConverterTypeMiniGrafUdfError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafUdfError_lower(_ value: MiniGrafUdfError) -> RustBuffer {
+    return FfiConverterTypeMiniGrafUdfError.lower(value)
+}
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * A fact value with its type kept, so a record can be written back exactly.
+ * `Ref` holds an entity UUID string. `Set` holds the elements of a set
+ * value in canonical order; an element that is itself a `Set` is API-021.
+ */
+
+public enum MiniGrafValue: Equatable, Hashable {
+    
+    case text(value: String
+    )
+    case int64(value: Int64
+    )
+    case float64(value: Double
+    )
+    case bool(value: Bool
+    )
+    case ref(value: String
+    )
+    case keyword(value: String
+    )
+    case null
+    case set(value: [MiniGrafValue]
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MiniGrafValue: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMiniGrafValue: FfiConverterRustBuffer {
+    typealias SwiftType = MiniGrafValue
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MiniGrafValue {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .text(value: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .int64(value: try FfiConverterInt64.read(from: &buf)
+        )
+        
+        case 3: return .float64(value: try FfiConverterDouble.read(from: &buf)
+        )
+        
+        case 4: return .bool(value: try FfiConverterBool.read(from: &buf)
+        )
+        
+        case 5: return .ref(value: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 6: return .keyword(value: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 7: return .null
+        
+        case 8: return .set(value: try FfiConverterSequenceTypeMiniGrafValue.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MiniGrafValue, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .text(value):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(value, into: &buf)
+            
+        
+        case let .int64(value):
+            writeInt(&buf, Int32(2))
+            FfiConverterInt64.write(value, into: &buf)
+            
+        
+        case let .float64(value):
+            writeInt(&buf, Int32(3))
+            FfiConverterDouble.write(value, into: &buf)
+            
+        
+        case let .bool(value):
+            writeInt(&buf, Int32(4))
+            FfiConverterBool.write(value, into: &buf)
+            
+        
+        case let .ref(value):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(value, into: &buf)
+            
+        
+        case let .keyword(value):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(value, into: &buf)
+            
+        
+        case .null:
+            writeInt(&buf, Int32(7))
+        
+        
+        case let .set(value):
+            writeInt(&buf, Int32(8))
+            FfiConverterSequenceTypeMiniGrafValue.write(value, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafValue_lift(_ buf: RustBuffer) throws -> MiniGrafValue {
+    return try FfiConverterTypeMiniGrafValue.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMiniGrafValue_lower(_ value: MiniGrafValue) -> RustBuffer {
+    return FfiConverterTypeMiniGrafValue.lower(value)
+}
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * A query keyword that `OpenOptions.allow_overrides` may let query text
+ * use. See the Rust `Overridable`.
+ */
+
+public enum Overridable: Equatable, Hashable {
+    
+    /**
+     * `:max-derived-facts` (in the defaults).
+     */
+    case maxDerivedFacts
+    /**
+     * `:max-results` (in the defaults).
+     */
+    case maxResults
+    /**
+     * `:query-memory-limit` (not in the defaults).
+     */
+    case queryMemoryLimit
+    /**
+     * `:max-iterations` (in the defaults).
+     */
+    case maxIterations
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension Overridable: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOverridable: FfiConverterRustBuffer {
+    typealias SwiftType = Overridable
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Overridable {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .maxDerivedFacts
+        
+        case 2: return .maxResults
+        
+        case 3: return .queryMemoryLimit
+        
+        case 4: return .maxIterations
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: Overridable, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .maxDerivedFacts:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .maxResults:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .queryMemoryLimit:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .maxIterations:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOverridable_lift(_ buf: RustBuffer) throws -> Overridable {
+    return try FfiConverterTypeOverridable.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOverridable_lower(_ value: Overridable) -> RustBuffer {
+    return FfiConverterTypeOverridable.lower(value)
+}
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * WAL durability mode. See the Rust `SyncMode`.
+ */
+
+public enum SyncMode: Equatable, Hashable {
+    
+    /**
+     * Flush the WAL after every write (the default).
+     */
+    case full
+    /**
+     * Flush only at checkpoints.
+     */
+    case normal
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SyncMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSyncMode: FfiConverterRustBuffer {
+    typealias SwiftType = SyncMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SyncMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .full
+        
+        case 2: return .normal
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SyncMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .full:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .normal:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSyncMode_lift(_ buf: RustBuffer) throws -> SyncMode {
+    return try FfiConverterTypeSyncMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSyncMode_lower(_ value: SyncMode) -> RustBuffer {
+    return FfiConverterTypeSyncMode.lower(value)
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
+    typealias SwiftType = Int64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionBool: FfiConverterRustBuffer {
+    typealias SwiftType = Bool?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterBool.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterBool.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
+    typealias SwiftType = String?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterString.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFactOrder: FfiConverterRustBuffer {
+    typealias SwiftType = FactOrder?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFactOrder.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFactOrder.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeSyncMode: FfiConverterRustBuffer {
+    typealias SwiftType = SyncMode?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeSyncMode.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeSyncMode.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterSequenceString.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterSequenceString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionSequenceTypeFactRecord: FfiConverterRustBuffer {
+    typealias SwiftType = [FactRecord]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterSequenceTypeFactRecord.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterSequenceTypeFactRecord.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionSequenceTypeOverridable: FfiConverterRustBuffer {
+    typealias SwiftType = [Overridable]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterSequenceTypeOverridable.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterSequenceTypeOverridable.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]
+
+    public static func write(_ value: [String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterString.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [String]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFactRecord: FfiConverterRustBuffer {
+    typealias SwiftType = [FactRecord]
+
+    public static func write(_ value: [FactRecord], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFactRecord.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FactRecord] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FactRecord]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFactRecord.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeIncomingRef: FfiConverterRustBuffer {
+    typealias SwiftType = [IncomingRef]
+
+    public static func write(_ value: [IncomingRef], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeIncomingRef.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [IncomingRef] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [IncomingRef]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeIncomingRef.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMiniGrafValue: FfiConverterRustBuffer {
+    typealias SwiftType = [MiniGrafValue]
+
+    public static func write(_ value: [MiniGrafValue], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMiniGrafValue.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MiniGrafValue] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MiniGrafValue]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMiniGrafValue.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOverridable: FfiConverterRustBuffer {
+    typealias SwiftType = [Overridable]
+
+    public static func write(_ value: [Overridable], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOverridable.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Overridable] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [Overridable]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOverridable.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDictionaryStringTypeMiniGrafBindValue: FfiConverterRustBuffer {
+    public static func write(_ value: [String: MiniGrafBindValue], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for (key, value) in value {
+            FfiConverterString.write(key, into: &buf)
+            FfiConverterTypeMiniGrafBindValue.write(value, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String: MiniGrafBindValue] {
+        let len: Int32 = try readInt(&buf)
+        var dict = [String: MiniGrafBindValue]()
+        dict.reserveCapacity(Int(len))
+        for _ in 0..<len {
+            let key = try FfiConverterString.read(from: &buf)
+            let value = try FfiConverterTypeMiniGrafBindValue.read(from: &buf)
+            dict[key] = value
+        }
+        return dict
+    }
+}
+/**
+ * The override list that applies when `OpenOptions.allow_overrides` is
+ * absent: the Rust `Overridable::DEFAULTS`.
+ */
+public func overridableDefaults() -> [Overridable]  {
+    return try!  FfiConverterSequenceTypeOverridable.lift(try! rustCall() {
+    uniffi_minigraf_ffi_fn_func_overridable_defaults($0
+    )
+})
+}
+
 private enum InitializationResult {
     case ok
     case contractVersionMismatch
@@ -717,10 +4276,115 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_minigraf_ffi_checksum_func_overridable_defaults() != 152) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafaccumulator_step() != 64285) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafaccumulator_finish() != 52764) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafaggregate_accumulator() != 1147) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafcursor_close() != 27337) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafcursor_next_batch() != 56129) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafcursor_vars() != 61510) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafdb_begin_write() != 15179) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafdb_begin_write_with() != 44447) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_minigraf_ffi_checksum_method_minigrafdb_checkpoint() != 61580) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafdb_current_tx_count() != 15370) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_minigraf_ffi_checksum_method_minigrafdb_execute() != 10180) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafdb_fact_log() != 28716) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafdb_prepare() != 5434) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafdb_query() != 13027) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafdb_register_aggregate() != 18282) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafdb_register_predicate() != 16995) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigraffactlog_close() != 5892) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigraffactlog_next_batch() != 45133) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigraflogwriter_advance_tx_count() != 11473) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigraflogwriter_append() != 21977) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigraflogwriter_append_batch() != 1790) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigraflogwriter_close() != 36700) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigraflogwriter_finish() != 58141) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigraflogwriter_is_open() != 61204) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigraflogwriter_tx_count() != 58439) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafpredicate_test() != 37307) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafpreparedquery_execute() != 14623) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafpreparedquery_query() != 315) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafpreparedquery_with_max_derived_facts() != 34580) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafpreparedquery_with_max_iterations() != 42339) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafpreparedquery_with_query_memory_limit() != 54654) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafwritetransaction_commit() != 7366) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafwritetransaction_execute() != 44774) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafwritetransaction_incoming_refs() != 65193) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafwritetransaction_is_open() != 23562) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_method_minigrafwritetransaction_rollback() != 13435) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_minigraf_ffi_checksum_constructor_minigrafdb_open() != 6242) {
@@ -729,7 +4393,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_minigraf_ffi_checksum_constructor_minigrafdb_open_in_memory() != 51357) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_minigraf_ffi_checksum_constructor_minigrafdb_open_with_options() != 14832) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_minigraf_ffi_checksum_constructor_minigraflogwriter_create() != 11011) {
+        return InitializationResult.apiChecksumMismatch
+    }
 
+    uniffiCallbackInitMiniGrafAccumulator()
+    uniffiCallbackInitMiniGrafAggregate()
+    uniffiCallbackInitMiniGrafPredicate()
     return InitializationResult.ok
 }()
 

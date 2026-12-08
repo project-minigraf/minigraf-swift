@@ -18,8 +18,8 @@ let package = Package(
         .binaryTarget(
             name: "minigrafFFI",
             // Updated by CI: release.yml
-            url: "https://github.com/project-minigraf/minigraf-swift/releases/download/v2.0.12/MinigrafKit-v2.0.12.xcframework.zip",
-            checksum: "40d7bbc8bb72faae7cf063fda1d16f16063ba2228c82018a41b6ffd3ea666992"
+            url: "https://github.com/project-minigraf/minigraf-swift/releases/download/v3.0.0-alpha/MinigrafKit-v3.0.0-alpha.xcframework.zip",
+            checksum: "f28e6a5d736e46b12a3ec4378bb9df620872c3242d61a756bac4ff4f77bc7b39"
         ),
         .target(
             name: "MinigrafKit",
