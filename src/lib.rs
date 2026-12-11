@@ -454,7 +454,7 @@ impl FactFilter {
 
 // ─── Bind values ─────────────────────────────────────────────────────────────
 
-/// The value of one `$slot` of a prepared query.
+/// The value of one `$slot` of a prepared query or transaction statement.
 ///
 /// `Value` fills an entity position with a `Ref`, and a value, expression or
 /// rule-argument position. `Entity` fills an entity position, and the others
@@ -1074,21 +1074,21 @@ impl IncomingRefs {
 
 /// A write transaction from `MiniGrafDb.begin_write`.
 ///
-/// `execute` runs one statement inside it: a `transact`/`retract` is staged
+/// `execute` runs one statement inside it: a `transact`/`retract`/`update` is staged
 /// and returns `{"ok":true}`, a `query` reads the committed facts plus the
 /// staged ones, and a `rule` is registered at once (a rollback keeps it). A
 /// statement that fails stages nothing and leaves the transaction open.
 /// `commit` applies everything as one transaction; `rollback` discards it.
 ///
 /// Once it committed (or failed to) or rolled back, it is finished: `execute`,
-/// `incoming_refs` and `commit` fail with API-018, and `rollback` and
+/// `execute_with`, `incoming_refs` and `commit` fail with API-018, and `rollback` and
 /// freeing it do nothing. Freed while open, it rolls back. Each call runs
 /// whole: one used from two threads at once runs their calls one after the
 /// other. It may be used and finished on any thread; INT-001 stays on the
 /// thread that began it. It keeps its database open until it is freed.
 ///
 /// A user function cannot call the transaction whose statement it runs in:
-/// there `execute`, `incoming_refs`, `commit` and `rollback` fail with INT-001 and change
+/// there `execute`, `execute_with`, `incoming_refs`, `commit` and `rollback` fail with INT-001 and change
 /// nothing, and `is_open` is true.
 #[derive(uniffi::Object)]
 pub struct MiniGrafWriteTransaction {
@@ -1145,6 +1145,22 @@ impl MiniGrafWriteTransaction {
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
         let _running = Running(&self.running);
         Ok(query_result_to_json(tx.execute(&datalog)?))
+    }
+
+    /// Run a query or bounded update with typed `$slot` bindings, returning JSON.
+    pub fn execute_with(
+        &self,
+        datalog: String,
+        bindings: HashMap<String, MiniGrafBindValue>,
+    ) -> Result<String, MiniGrafError> {
+        self.refuse_own_statement()?;
+        let mut guard = lock(&self.inner)?;
+        let tx = guard.as_mut().ok_or_else(finished)?;
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
+        let _running = Running(&self.running);
+        Ok(query_result_to_json(
+            tx.execute_with(&datalog, &core_bindings(&bindings)?)?,
+        ))
     }
 
     /// Look up incoming scalar references visible to this write transaction (v3).
@@ -3230,3 +3246,6 @@ mod tests {
         assert!(tx.is_open());
     }
 }
+
+#[cfg(test)]
+mod update_tests;

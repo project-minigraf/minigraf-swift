@@ -257,4 +257,110 @@ final class ContractTests: XCTestCase {
             try tx.commit()
         }
     }
+    func testUpdates() throws {
+        func check(_ condition: Bool, _ what: String) { XCTAssertTrue(condition, what) }
+        func errorText(_ body: () throws -> Void) -> String {
+            do { try body(); return "no error" }
+            catch let e as MiniGrafError { return e.message }
+            catch { return "unexpected error" }
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func path(_ name: String) -> String { dir.appendingPathComponent(name).path }
+        do {
+            let update = """
+                (update [:where [?e :task/status :draft]
+                    :retract [[?e :task/status :draft]] :assert [[?e $attr $next]]
+                    :max-work $work :max-writes $writes])
+                """
+            let status = "(query [:find ?s :where [?e :task/status ?s] :order-by [?s]])"
+            let bindings: [String: (any MinigrafBindable)?] = [
+                "attr": MiniGrafValue.keyword(value: ":task/status"),
+                "next": MiniGrafValue.keyword(value: ":ready"), "work": 1000, "writes": 6,
+            ]
+            func statuses(_ value: String) -> String {
+                "{\"results\":[[\"\(value)\"],[\"\(value)\"],[\"\(value)\"]],\"variables\":[\"?s\"]}"
+            }
+            let updatePath = path("updates.graph")
+            do {
+                let db = try MiniGrafDb.open(path: updatePath)
+                check(errorText { _ = try db.execute(datalog: update) }.hasPrefix("[API-028]"), "explicit transaction required")
+                try db.withWriteTransaction { tx in
+                    _ = try tx.execute(datalog: "(transact [[:a :task/status :draft] [:b :task/status :draft] [:c :task/status :draft]])")
+                    for (slot, cap, code) in [("work", 0, "QRY-016"), ("writes", 5, "QRY-017")] {
+                        var limited = bindings
+                        limited[slot] = cap
+                        check(errorText { _ = try tx.executeWith(update, limited) }.hasPrefix("[\(code)]"), code)
+                        check(try tx.execute(datalog: status) == statuses(":draft"), "failure keeps earlier statements")
+                    }
+                    var wrong = bindings
+                    wrong["attr"] = ":status"
+                    check(errorText { _ = try tx.executeWith(update, wrong) }.hasPrefix("[API-024]"), "attribute needs Keyword")
+                    check(try tx.executeWith(update, bindings) == "{\"ok\":true}", "retry")
+                    check(try tx.executeWith("(query [:find ?s :where [?e :task/status ?s] [(= ?s $wanted)]])",
+                        ["wanted": MiniGrafValue.keyword(value: ":ready")]) == statuses(":ready"), "typed query")
+                    _ = try tx.execute(datalog: "(update [:where [?e :task/status :ready] :assert [[?e :seen true]] :max-work 1000 :max-writes 3])")
+                    try tx.commit()
+                    check(errorText { _ = try tx.executeWith("invalid", ["bad": MiniGrafBindValue.entity(uuid: "invalid")]) }.hasPrefix("[API-018]"), "finished before conversion")
+                    check(errorText { _ = try tx.execute(datalog: update) }.hasPrefix("[API-018]"), "finished literal")
+                }
+            }
+            let db = try MiniGrafDb.open(path: updatePath)
+            check(try db.execute(datalog: status) == statuses(":ready"), "reopen")
+            for explicit in [false, true] {
+                try db.withWriteTransaction { tx in
+                    _ = try tx.executeWith("(update [:where [?e :task/status :ready] :retract [[?e :task/status :ready]] :max-work 1000 :max-writes 3])", [:])
+                    check(try tx.execute(datalog: status) == "{\"results\":[],\"variables\":[\"?s\"]}", "staged retraction")
+                    if explicit { try tx.rollback() }
+                }
+                check(try db.execute(datalog: status) == statuses(":ready"), "rollback and scope exit")
+            }
+            let target = "00000000-0000-0000-0000-000000000007"
+            let text = "\"]) (transact [[:evil :n 1]])"
+            let values: [MiniGrafValue] = [.ref(value: target), .keyword(value: ":" + target), .text(value: target), .text(value: text)]
+            try db.withWriteTransaction { tx in
+                _ = try tx.execute(datalog: "(transact [[:e :seed 1]])")
+                for value in values {
+                    _ = try tx.executeWith("(update [:where [?e :seed 1] :assert [[?e :value $v]] :max-work 100 :max-writes 1])", ["v": value])
+                }
+                check(try tx.executeWith("(query [:find ?v :where [?e :value ?v] [(ref? ?v)]])", [:]) == "{\"results\":[[\"\(target)\"]],\"variables\":[\"?v\"]}", "Ref distinct")
+                check(try tx.executeWith("(query [:find ?v :where [?e :value ?v] [(keyword? ?v)]])", [:]) == "{\"results\":[[\":\(target)\"]],\"variables\":[\"?v\"]}", "Keyword distinct")
+                try tx.commit()
+            }
+            let log = try db.factLog(filter: FactFilter(attributes: [":value"]))
+            let records = try log.nextBatch(maxRecords: 100)!
+            check(Set(records.map { $0.value }) == Set(values), "stored Ref, Keyword and String remain distinct")
+            log.close()
+
+            final class UpdateCallback: MiniGrafPredicate {
+                let tx: MiniGrafWriteTransaction
+                init(_ tx: MiniGrafWriteTransaction) { self.tx = tx }
+                func test(value: MiniGrafValue) throws -> Bool {
+                    let calls: [() throws -> Void] = [
+                        { _ = try self.tx.execute(datalog: "invalid") },
+                        { _ = try self.tx.executeWith("invalid", ["bad": MiniGrafBindValue.entity(uuid: "invalid")]) },
+                        { _ = try self.tx.incomingRefs(target: "invalid", maxLinks: -1, maxRecords: -1) },
+                        { try self.tx.commit() }, { try self.tx.rollback() },
+                    ]
+                    for call in calls {
+                        do { try call(); return false }
+                        catch let error as MiniGrafError {
+                            if !error.message.hasPrefix("[INT-001]") { return false }
+                        }
+                    }
+                    return true
+                }
+            }
+            try db.withWriteTransaction { tx in
+                try db.registerPredicate(name: "update-callback?", predicate: UpdateCallback(tx))
+                let query = "(query [:find ?s :where [?e :task/status ?s] [(update-callback? ?s)]])"
+                check(try tx.execute(datalog: query) == statuses(":ready"), "execute callback reentry")
+                check(try tx.executeWith(query, [:]) == statuses(":ready"), "executeWith callback reentry")
+                _ = try tx.executeWith(update, bindings)
+                try tx.commit()
+            }
+        }
+    }
+
 }

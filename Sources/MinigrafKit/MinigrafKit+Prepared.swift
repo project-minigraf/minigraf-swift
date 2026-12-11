@@ -114,3 +114,11 @@ extension MiniGrafPreparedQuery {
         try query(bindings: bindValues(bindings))
     }
 }
+
+
+extension MiniGrafWriteTransaction {
+    /// Runs a query or bounded update with plain or typed slot values and returns JSON.
+    public func executeWith(_ datalog: String, _ bindings: [String: (any MinigrafBindable)?]) throws -> String {
+        try executeWith(datalog: datalog, bindings: bindValues(bindings))
+    }
+}
