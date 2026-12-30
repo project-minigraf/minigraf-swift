@@ -430,7 +430,7 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 [[package]]
 name = "minigraf"
 version = "3.0.0-alpha"
-source = "git+https://github.com/project-minigraf/minigraf?rev=c4a46fd5186b4b335a8f9d9fdf1f72088c219f9f#c4a46fd5186b4b335a8f9d9fdf1f72088c219f9f"
+source = "git+https://github.com/project-minigraf/minigraf?rev=bf6c7deb10cc40b50a8613ecd59f8b3ec683c6f5#bf6c7deb10cc40b50a8613ecd59f8b3ec683c6f5"
 dependencies = [
  "anyhow",
  "crc32fast",

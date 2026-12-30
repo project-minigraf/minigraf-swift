@@ -19,7 +19,7 @@ uniffi::setup_scaffolding!();
 
 // ─── Error type ──────────────────────────────────────────────────────────────
 
-#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[derive(Debug, Clone, thiserror::Error, uniffi::Error)]
 pub enum MiniGrafError {
     #[error("storage error: {msg}")]
     Storage { msg: String },
@@ -74,6 +74,8 @@ fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>, MiniGrafError> {
 
 // Counts cross the FFI as signed integers: Kotlin's unsigned types cannot be
 // called from Java. A negative or oversized count is API-017.
+// Read and commit versions cross as `u64`, because rounding one would break
+// comparisons.
 
 fn to_u64(n: i64, what: &str) -> Result<u64, MiniGrafError> {
     u64::try_from(n).map_err(|_| {
@@ -555,7 +557,8 @@ impl MiniGrafDb {
         let cursor = self.db()?.query(&datalog)?;
         Ok(Arc::new(MiniGrafCursor {
             vars: cursor.vars().to_vec(),
-            inner: Mutex::new(Some(cursor)),
+            inner: Mutex::new(Some(CursorState::Reading(cursor))),
+            running: Mutex::new(None),
         }))
     }
 
@@ -720,7 +723,8 @@ impl MiniGrafPreparedQuery {
         let cursor = self.inner.query(&core_bindings(&bindings)?)?;
         Ok(Arc::new(MiniGrafCursor {
             vars: cursor.vars().to_vec(),
-            inner: Mutex::new(Some(cursor)),
+            inner: Mutex::new(Some(CursorState::Reading(cursor))),
+            running: Mutex::new(None),
         }))
     }
 
@@ -772,12 +776,34 @@ impl MiniGrafPreparedQuery {
 
 // ─── MiniGrafCursor ──────────────────────────────────────────────────────────
 
+enum CursorState {
+    Reading(minigraf::Cursor),
+    /// The end was reached. The core cursor is dropped to release its
+    /// snapshot, so the outcome of its version lookup is kept.
+    Ended(Result<u64, MiniGrafError>),
+}
+
 /// The rows of one query answer, in batches.
 #[derive(uniffi::Object)]
 pub struct MiniGrafCursor {
     vars: Vec<String>,
-    /// `None` after `close()` or the end.
-    inner: Mutex<Option<minigraf::Cursor>>,
+    /// `None` after `close()`.
+    inner: Mutex<Option<CursorState>>,
+    /// The thread reading a batch, which holds `inner` meanwhile. A call from
+    /// it comes from a user function and would wait for `inner` forever.
+    running: Mutex<Option<std::thread::ThreadId>>,
+}
+
+impl MiniGrafCursor {
+    /// Checked before `inner` is locked: another thread's call waits.
+    fn refuse_own_batch(&self) -> Result<(), MiniGrafError> {
+        if runs_here(&self.running) {
+            return Err(MiniGrafError::Other {
+                msg: "the cursor is already reading a batch".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[uniffi::export]
@@ -789,22 +815,48 @@ impl MiniGrafCursor {
 
     /// The next batch of at most `max_rows` rows (0 counts as 1), as a JSON
     /// array of rows encoded like `execute()`'s `results`; `None` at the end
-    /// or after `close()`. A batch is never empty.
+    /// or after `close()`. A batch is never empty. Fails in a user function
+    /// that this cursor's batch is running.
     pub fn next_batch(&self, max_rows: i32) -> Result<Option<String>, MiniGrafError> {
+        self.refuse_own_batch()?;
         let mut guard = lock(&self.inner)?;
-        let Some(cursor) = guard.as_mut() else {
+        let Some(CursorState::Reading(cursor)) = guard.as_mut() else {
             return Ok(None);
         };
-        match cursor.next_batch(to_usize(i64::from(max_rows), "max_rows")?)? {
-            Some(batch) => Ok(Some(rows_to_json(batch.rows()))),
-            None => {
-                *guard = None;
-                Ok(None)
-            }
+        let max_rows = to_usize(i64::from(max_rows), "max_rows")?;
+        let batch = {
+            let _running = Running::here(&self.running);
+            cursor.next_batch(max_rows)?
+        };
+        if let Some(batch) = batch {
+            return Ok(Some(rows_to_json(batch.rows())));
+        }
+        let version = cursor.snapshot_version().map_err(MiniGrafError::from);
+        *guard = Some(CursorState::Ended(version));
+        Ok(None)
+    }
+
+    /// The newest transaction number recorded in the history this cursor
+    /// reads, or 0 for an empty history. Filters, later commits and the rows
+    /// read so far do not change it. On one open database, until its counter
+    /// runs out, this is at least the number from `commit_with_version`
+    /// exactly when the history includes that commit.
+    ///
+    /// API-018 after `close()`. A failed lookup can be retried while rows
+    /// remain. If the lookup made at the end fails, this returns that error
+    /// from then on. Fails in a user function that this cursor's batch is
+    /// running.
+    pub fn snapshot_version(&self) -> Result<u64, MiniGrafError> {
+        self.refuse_own_batch()?;
+        match lock(&self.inner)?.as_ref() {
+            Some(CursorState::Reading(cursor)) => Ok(cursor.snapshot_version()?),
+            Some(CursorState::Ended(version)) => version.clone(),
+            None => Err(minigraf::MinigrafError::closed("cursor").into()),
         }
     }
 
-    /// Release the cursor. Later `next_batch` calls return `None`.
+    /// Release the cursor. Later `next_batch` calls return `None`, and
+    /// `snapshot_version` fails with API-018.
     pub fn close(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             *guard = None;
@@ -1081,15 +1133,16 @@ impl IncomingRefs {
 /// `commit` applies everything as one transaction; `rollback` discards it.
 ///
 /// Once it committed (or failed to) or rolled back, it is finished: `execute`,
-/// `execute_with`, `incoming_refs` and `commit` fail with API-018, and `rollback` and
-/// freeing it do nothing. Freed while open, it rolls back. Each call runs
+/// `execute_with`, `incoming_refs`, `commit` and `commit_with_version` fail with
+/// API-018, and `rollback` and freeing it do nothing. Freed while open, it rolls back. Each call runs
 /// whole: one used from two threads at once runs their calls one after the
 /// other. It may be used and finished on any thread; INT-001 stays on the
 /// thread that began it. It keeps its database open until it is freed.
 ///
 /// A user function cannot call the transaction whose statement it runs in:
-/// there `execute`, `execute_with`, `incoming_refs`, `commit` and `rollback` fail with INT-001 and change
-/// nothing, and `is_open` is true.
+/// there `execute`, `execute_with`, `incoming_refs`, `commit`,
+/// `commit_with_version` and `rollback` fail with INT-001 and change nothing,
+/// and `is_open` is true.
 #[derive(uniffi::Object)]
 pub struct MiniGrafWriteTransaction {
     /// `None` once finished.
@@ -1100,9 +1153,23 @@ pub struct MiniGrafWriteTransaction {
     running: Mutex<Option<std::thread::ThreadId>>,
 }
 
-/// Clears `MiniGrafWriteTransaction::running` when the statement ends, also
-/// by a panic.
+/// Marks this thread as running a statement or reading a batch. Cleared when
+/// that ends, also by a panic. Declare it after the guard of the object's
+/// `inner`, so that it is cleared before `inner` is released.
 struct Running<'a>(&'a Mutex<Option<std::thread::ThreadId>>);
+
+impl<'a> Running<'a> {
+    fn here(running: &'a Mutex<Option<std::thread::ThreadId>>) -> Self {
+        *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
+        Running(running)
+    }
+}
+
+/// Whether this thread is the one in `running`. Only that thread can read its
+/// own id there, so the answer cannot change under the caller.
+fn runs_here(running: &Mutex<Option<std::thread::ThreadId>>) -> bool {
+    *running.lock().unwrap_or_else(|e| e.into_inner()) == Some(std::thread::current().id())
+}
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
@@ -1111,11 +1178,8 @@ impl Drop for Running<'_> {
 }
 
 impl MiniGrafWriteTransaction {
-    /// Whether this thread is running a statement of this transaction. Only
-    /// the thread that set `running` can read its own id there, so the answer
-    /// cannot change under the caller.
     fn in_own_statement(&self) -> bool {
-        *self.running.lock().unwrap_or_else(|e| e.into_inner()) == Some(std::thread::current().id())
+        runs_here(&self.running)
     }
 
     /// INT-001 for a call from a user function of this transaction's running
@@ -1141,9 +1205,7 @@ impl MiniGrafWriteTransaction {
         self.refuse_own_statement()?;
         let mut guard = lock(&self.inner)?;
         let tx = guard.as_mut().ok_or_else(finished)?;
-        // Declared after `guard`, so cleared before `inner` is released.
-        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
-        let _running = Running(&self.running);
+        let _running = Running::here(&self.running);
         Ok(query_result_to_json(tx.execute(&datalog)?))
     }
 
@@ -1156,8 +1218,7 @@ impl MiniGrafWriteTransaction {
         self.refuse_own_statement()?;
         let mut guard = lock(&self.inner)?;
         let tx = guard.as_mut().ok_or_else(finished)?;
-        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
-        let _running = Running(&self.running);
+        let _running = Running::here(&self.running);
         Ok(query_result_to_json(
             tx.execute_with(&datalog, &core_bindings(&bindings)?)?,
         ))
@@ -1194,12 +1255,22 @@ impl MiniGrafWriteTransaction {
         IncomingRefs::from_core(tx.incoming_refs(target, limits)?)
     }
 
-    /// Commit every staged change as one transaction. A commit that fails
-    /// rolls the transaction back; either way it is finished.
+    /// Commit the staged changes as one transaction. An error does not mean
+    /// that the changes were rolled back: checkpointing and WAL cleanup can
+    /// fail after the changes are applied. Once this method takes the
+    /// transaction, it finishes it even on error.
     pub fn commit(&self) -> Result<(), MiniGrafError> {
+        self.commit_with_version().map(|_| ())
+    }
+
+    /// `commit()`, returning the transaction number recorded on the committed
+    /// facts, or `None` when there were none. Compare it with a cursor's
+    /// `snapshot_version` on the same open database. An error gives no number,
+    /// even if reads already show the facts.
+    pub fn commit_with_version(&self) -> Result<Option<u64>, MiniGrafError> {
         self.refuse_own_statement()?;
         let tx = lock(&self.inner)?.take().ok_or_else(finished)?;
-        Ok(tx.commit()?)
+        Ok(tx.commit_with_version()?)
     }
 
     /// Discard every staged change. Does nothing on a finished transaction.
@@ -3249,3 +3320,6 @@ mod tests {
 
 #[cfg(test)]
 mod update_tests;
+
+#[cfg(test)]
+mod version_tests;

@@ -37,6 +37,26 @@ final class ContractTests: XCTestCase {
         XCTAssertEqual(r.first?.first as? String, "Bob", "file-backed database lost its data on reopen")
     }
 
+    func testReadAndCommitVersions() throws {
+        let db = try MiniGrafDb.openInMemory()
+        let before = try db.query(datalog: "(query [:find ?n :where [?e :n ?n]])")
+        let version: UInt64? = try db.withWriteTransaction { tx in
+            _ = try tx.execute(datalog: "(transact [[:a :n 1]])")
+            return try tx.commitWithVersion()
+        }
+        XCTAssertEqual(version, 1)
+        XCTAssertNil(try before.nextBatch(maxRows: 1))
+        XCTAssertEqual(try before.snapshotVersion(), 0)
+        let after = try db.query(datalog: "(query [:find ?n :where [?e :n ?n]])")
+        XCTAssertEqual(try after.nextBatch(maxRows: 10), "[[1]]")
+        XCTAssertNil(try after.nextBatch(maxRows: 10))
+        XCTAssertEqual(try after.snapshotVersion(), version)
+        after.close()
+        XCTAssertThrowsError(try after.snapshotVersion()) { error in
+            XCTAssertTrue((error as? MiniGrafError)?.message.hasPrefix("[API-018]") == true, "\(error)")
+        }
+    }
+
     func testPreparedQuery() throws {
         let db = try MiniGrafDb.openInMemory()
         _ = try db.execute(datalog: #"(transact [[:alice :name "Alice"] [:bob :name "Bob"]])"#)

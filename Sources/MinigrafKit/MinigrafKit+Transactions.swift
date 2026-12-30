@@ -9,8 +9,8 @@ extension MiniGrafDb {
     }
 
     /// Runs `body` in a write transaction and returns its result. The
-    /// transaction rolls back when `body` throws or returns without calling
-    /// `commit()`: a commit is always explicit.
+    /// transaction rolls back if it is still open when `body` returns or
+    /// throws: a commit is always explicit.
     ///
     /// ```swift
     /// try db.withWriteTransaction { tx in
