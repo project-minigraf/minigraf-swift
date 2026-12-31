@@ -715,6 +715,69 @@ do {
     }
 }
 
+// Read and commit versions (minigraf#1031)
+final class CallsBack: MiniGrafPredicate, @unchecked Sendable {
+    var call: () throws -> Void = {}
+    var texts: [String] = []
+    func test(value: MiniGrafValue) throws -> Bool {
+        texts.append(errorText(call))
+        return true
+    }
+}
+
+do {
+    let numbers = "(query [:find ?n :where [?e :n ?n]])"
+    let db = try MiniGrafDb.openInMemory()
+    let empty = try db.query(datalog: numbers)
+    check(try empty.snapshotVersion() == 0, "empty history")
+    check(try empty.nextBatch(maxRows: 1) == nil, "no rows")
+    check(try empty.snapshotVersion() == 0, "empty history after the end")
+    _ = try db.execute(datalog: "(transact [[:a :n 1]])")
+    _ = try db.execute(datalog: "(transact [[:b :n 2]])")
+    let cursors = [
+        try db.query(datalog: numbers),
+        try db.prepare(datalog: numbers).query([:]),
+        try db.query(datalog: "(query [:find ?n :as-of 1 :where [?e :n ?n]])"),
+    ]
+    let version: UInt64? = try db.withWriteTransaction { tx in
+        _ = try tx.execute(datalog: "(transact [[:c :n 3]])")
+        let version = try tx.commitWithVersion()
+        check(errorText { _ = try tx.commitWithVersion() }.hasPrefix("[API-018]"), "finished commitWithVersion")
+        return version
+    }
+    check(version == 3, "the commit's own number")
+    for (cursor, expected) in zip(cursors, [2, 2, 1]) {
+        check(try cursor.snapshotVersion() == 2, "version before a batch")
+        var rows = 0
+        try cursor.forEachBatch(size: 1) { _ in rows += 1 }
+        check(rows == expected, "every row")
+        check(try cursor.snapshotVersion() == 2, "version after the end")
+        cursor.close()
+        check(errorText { _ = try cursor.snapshotVersion() }.hasPrefix("[API-018]"), "version after close")
+    }
+    check(try db.query(datalog: numbers).snapshotVersion() == version, "a later read includes the commit")
+    let none = try db.withWriteTransaction { tx in
+        _ = try tx.execute(datalog: numbers)
+        return try tx.commitWithVersion()
+    }
+    check(none == nil, "no facts, no version")
+
+    let back = CallsBack()
+    try db.registerPredicate(name: "version-callback?", predicate: back)
+    let own = try db.query(datalog: "(query [:find ?n :where [:a :n ?n] [(version-callback? ?n)]])")
+    back.call = { _ = try own.snapshotVersion() }
+    check(try own.nextBatch(maxRows: 10) == "[[1]]", "the batch goes on")
+    check(back.texts == ["the cursor is already reading a batch"], "a cursor's own batch")
+    try db.withWriteTransaction { tx in
+        _ = try tx.execute(datalog: "(transact [[:d :n 4]])")
+        back.call = { _ = try tx.commitWithVersion() }
+        _ = try tx.execute(datalog: "(query [:find ?n :where [:d :n ?n] [(version-callback? ?n)]])")
+        check(back.texts.count == 2 && back.texts[1].hasPrefix("[INT-001]"), "a transaction's own statement")
+        check(try tx.commitWithVersion() == 4, "still open")
+    }
+    back.call = {}
+}
+
 try? FileManager.default.removeItem(at: dir)
 if failures > 0 {
     print("\(failures) check(s) failed")

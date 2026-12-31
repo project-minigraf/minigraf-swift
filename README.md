@@ -224,14 +224,14 @@ _ = try db.execute(datalog: "(query [:find ?a (product ?a :over (:order-by ?a)) 
 
 A write transaction stages several `transact`, `retract` and `query` statements, with
 queries seeing what it staged, and then commits them as one transaction or rolls them
-back (minigraf#824). Available in the pinned, unreleased v3 core (commit
-`38b10383`), which also provides incoming references.
+back (minigraf#824).
+First in `3.0.0-alpha`, which also provides incoming references.
 
 ```swift
 let db = try MiniGrafDb.open(path: "bank.graph")
 _ = try db.execute(datalog: "(transact [[:alice :balance 100] [:bob :balance 50]])")
 
-// The closure form rolls back when the closure throws or returns without commit().
+// The closure form rolls back if the transaction is still open when the closure exits.
 try db.withWriteTransaction(options: TxOptions(chunkFacts: 10_000)) { tx in
     _ = try tx.execute(datalog: "(transact [[:alice :balance 70] [:bob :balance 80]])")
     _ = try tx.execute(datalog: "(retract [[:alice :balance 100] [:bob :balance 50]])")
@@ -256,8 +256,8 @@ try db.withWriteTransaction(options: TxOptions(chunkFacts: 10_000)) { tx in
   WAL can fail after a large transaction has committed. Check whether the
   facts were applied before retrying. If the failed checkpoint leaves the
   handle rejecting writes with STG-046, reopen it and check again. On a
-  finished transaction, `execute`, `incomingRefs` and `commit` throw API-018,
-  and `rollback` does nothing.
+  finished transaction, `execute`, `executeWith`, `incomingRefs`, `commit` and
+  `commitWithVersion` throw API-018, and `rollback` does nothing.
 - Commit is always explicit. When ARC releases the last reference to an open
   transaction, it rolls back. Finish it yourself or use `withWriteTransaction`
   so the write lock is released promptly.
@@ -265,13 +265,40 @@ try db.withWriteTransaction(options: TxOptions(chunkFacts: 10_000)) { tx in
   `query`, `prepare`, `factLog`, `checkpoint`, another `beginWrite` and prepared
   queries fail with INT-001. That also applies to those calls from user
   functions run by the transaction. A user function gets INT-001 if it calls
-  `execute`, `incomingRefs`, `commit` or `rollback` on its own transaction.
+  `execute`, `incomingRefs`, `commit`, `commitWithVersion` or `rollback` on its own
+  transaction.
 - On other threads, writes and attempts to start a transaction wait until it
   finishes; queries still see committed data. Use the transaction on the thread
   that opened it. A different thread that uses the transaction and then writes
   through the database can wait for that same transaction to finish.
 - Rules registered inside a transaction stay registered after a rollback.
 - The transaction keeps its database open until it is released.
+
+### Read and commit versions
+
+To tell whether a read included a write, compare two transaction numbers from the same
+open database (minigraf#1031, first in the next 3.0.0-line release):
+
+```swift
+let version = try db.withWriteTransaction { tx in
+    _ = try tx.execute(datalog: "(transact [[:alice :balance 90]])")
+    return try tx.commitWithVersion() // a UInt64, or nil if there was nothing to record
+}
+
+let cursor = try db.query(datalog: "(query [:find ?b :where [:alice :balance ?b]])")
+if let version, try cursor.snapshotVersion() >= version {
+    // The history this query reads includes the commit, even if a filter hides its facts.
+}
+```
+
+- `cursor.snapshotVersion()` returns the newest transaction number recorded in the
+  history the cursor reads, or 0 for an empty history. It also works after the last row,
+  and throws API-018 after `close()`.
+- A failed lookup can be retried while rows remain. If the lookup made at the end of the
+  rows fails, `snapshotVersion()` throws that error from then on; the rows are not affected.
+- An error from `commitWithVersion()` gives no number, even if reads already show the facts.
+- Do not compare numbers across a reopen, between files or after the 64-bit counter runs
+  out, or take one as proof of durability. See [comparison limits](https://github.com/project-minigraf/minigraf/blob/main/docs/DURABILITY.md#read-and-commit-versions).
 
 ### Incoming references (v3)
 

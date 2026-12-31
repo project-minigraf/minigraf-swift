@@ -16,7 +16,7 @@ path = "src/uniffi_bindgen.rs"
 
 [dependencies]
 # Unreleased core; the release workflow converts this to an exact registry pin.
-minigraf = { git = "https://github.com/project-minigraf/minigraf", rev = "c4a46fd5186b4b335a8f9d9fdf1f72088c219f9f" }
+minigraf = { git = "https://github.com/project-minigraf/minigraf", rev = "bf6c7deb10cc40b50a8613ecd59f8b3ec683c6f5" }
 uniffi = { version = "0.31.1", features = ["cli"] }
 thiserror = "2.0.18"
 serde_json = "1.0.149"
